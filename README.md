@@ -3,16 +3,20 @@
 MoviePilot V3 插件。基于 Netflix 官方公开的 [Tudum Top 10](https://www.netflix.com/tudum/top10) 周榜数据（全球 + 90+ 国家/地区），覆盖 **剧集（英语/非英语）+ 电影（英语/非英语）** 共四个榜单分类。每周自动刷新，TMDB 识别媒体信息后可在 MoviePilot 内：
 
 - 浏览全部榜单项（海报、片名、季数、观看时长/次数、上榜周数）
-- 一键添加订阅
+- 一键添加订阅（支持分季独立订阅）
 - 接收新上榜/排名变化通知
 - 自动订阅新入榜作品（可选）
+- 首页仪表盘大屏展示（可开关）
+
+当前版本：**v1.1.21**
 
 ## 插件目录
 
 | 路径 | 说明 |
 | --- | --- |
-| [`plugins.v3/netflixtop10/`](plugins.v3/netflixtop10/) | 插件源码（`__init__.py` + `scraper.py` + `package.v3.json` + `README.md`） |
+| [`plugins.v3/netflixtop10/`](plugins.v3/netflixtop10/) | 插件源码（`__init__.py` + `package.v3.json` + `README.md`） |
 | [`plugins.v3/netflixtop10/README.md`](plugins.v3/netflixtop10/README.md) | 安装、配置、API 详细文档 |
+| [`tests/`](tests/) | 离线单测（标题匹配优先级、海报卡结构约束、版本号一致性） |
 
 ## 安装
 

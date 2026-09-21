@@ -2,6 +2,17 @@
 
 MoviePilot V3 插件。基于 Netflix 官方公开的 [Tudum Top 10](https://www.netflix.com/tudum/top10) 周榜数据，覆盖 **剧集（英语/非英语）+ 电影（英语/非英语）** 共四个榜单分类。
 
+**v1.1.21**（以「MoviePilot V2 终极稳定版 v1.1.21」代码为基线整体替换 + V3 适配）：
+- 🆕 **首页仪表盘大屏**：`get_dashboard` / `get_dashboard_meta`，可挂载到 MoviePilot 首页，组件自动装入可滚动视口（支持滚轮翻阅）。
+- 🆕 **动态自选地区**：预设全球/中国香港/美国/韩国/日本，外加配置表单中选中的任意 Netflix 市场；**按地区分桶缓存**（`netflixtop10_rank_<scope>`），切换地区已抓取过就直接命中。
+- 🆕 **精准分季订阅**：解析 `season_title` 为「第N季」，列表与卡片显示季数徽章，订阅时携带季号（同一剧不同季可独立订阅）。
+- 🆕 **新上榜提醒升级**：按「周 + 片目」去重，每 8 条一批推送并附带随机海报。
+- 🧩 **V3 适配**：宿主导入优先 `app.sdk.*` / `app.db.oper.*`（失败回退 V2 路径）；订阅链优先 V3 的 `media_source + media_id` 签名（回退 V2 `tmdbid`）；`MetaInfo` 经 `_create_meta_info()` 兼容 V2/V3 两种构造；站内详情页链接改用 MP v3 前端 `/media` 路由的 query 键名（`media_source` / `media_id` / `title` / `year` / `type`）。
+- ⚠️ 解析逻辑已内联回 `__init__.py`，原 `scraper.py` 已移除。
+
+**v1.1.3 修复**：
+- 🩹 **点「订阅」不再连带跳转详情页**：订阅按钮原先位于卡片 `<a>` 内，MoviePilot 插件页的点击事件无法阻止冒泡，点订阅会同时激活详情页链接且订阅结果无反馈。现已把按钮移出 `<a>`（只有海报与文字区可跳详情），按钮状态文案细化为 订阅 / 订阅已添加 / 影片已入库 / 未识别 TMDB。
+
 **v1.1.2 修复**：
 - 🩹 **修复历史误识别被永久黏住**：刷新时原本只要旧缓存里有 `tmdbid` 就直接复用，导致一次识别错误（如 `Shrek` 认成 *Shrek Stories*）会一直沿用。现在复用前先确认识别缓存里仍有该条目的有效记录，否则重新识别。
 - 🩹 补齐缺失的 `re` 模块导入（此前 `_NETFLIX_SUFFIX_RE` 会在导入期抛 `NameError`，插件 API 全部 404）。
@@ -120,7 +131,7 @@ https://github.com/hongyu7314/netflixtop10-plugin
 
 - **TMDB 识别失败** → 海报占位 + 订阅按钮禁用（不影响其他条目）
 - **网络被 Netflix 拒绝** → 自动重试 2 次（指数退避），失败后保留旧数据 + 错误日志
-- **TSV 格式变化** → `scraper.parse_tsv` 会因缺列抛出 `ValueError`，插件捕获后告警但不崩溃
+- **TSV 格式变化** → `parse_tsv` 会因缺列抛出 `ValueError`，插件捕获后告警但不崩溃
 - **地区切换网络失败** → 详情页顶部 alert 显示"切换中"，旧缓存继续展示，后台线程重试
 - **容器重启后 view_scope 恢复** → 通过独立 `netflixtop10_view_scope` 缓存键持久化
 

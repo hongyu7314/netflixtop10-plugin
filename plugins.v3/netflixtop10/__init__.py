@@ -1,7 +1,25 @@
 """
-网飞排行榜 - MoviePilot V3 插件
-基于 Netflix 官方 Tudum Top 10 周榜数据（全球/国家维度、剧集/电影、英语/非英语分类），
-TMDB 识别媒体信息，支持一键订阅、新上榜提醒与自动订阅。
+网飞热门榜 - MoviePilot V3 插件（v1.1.21）
+
+本版以「MoviePilot V2 终极稳定版 v1.1.21」的插件代码为基线整体替换，
+并补齐 MoviePilot V3 运行环境所需的适配，以及 V3 线上已验证的修复。
+
+V3 适配
+- 宿主导入优先 V3（app.sdk.* / app.db.oper.*），失败回退 V2（app.core.config /
+  app.log / app.utils.http / app.db.*_oper），保证两个大版本都能加载。
+- 订阅链 SubscribeChain().add 优先使用 V3 签名（media_source + media_id），
+  失败再回退 V2 签名（tmdbid）；MetaInfo 由 _create_meta_info() 兼容 V2/V3 两种构造。
+- 系统详情页链接使用 MoviePilot v3 前端 /media 路由的 query 键名：
+  media_source / media_id / title / year / type（电影|电视剧）。
+
+自 V3 线（v1.1.x）合并回来的修复
+- 识别缓存命名空间带版本号（netflixtop10_tmdb_v2_），识别策略变更可一次性作废历史错误缓存。
+- TMDB 识别直连底层 Search 客户端（api.search.movies / api.search.tv_shows）
+  并做严格标题匹配，绕开宿主 TmdbApi 按中文名子串过滤导致英文榜单被整批丢弃的问题。
+- 「订阅」按钮渲染在 <a> 之外：MoviePilot 插件页的点击事件无法阻止冒泡，
+  按钮放在 <a> 内会导致点订阅同时激活详情页链接。
+- 订阅/入库状态查询结果缓存 30 分钟，并在订阅变更事件、订阅成功时立即失效。
+- 清理缓存时清空全部 netflixtop10_* 键并立即重建。
 
 数据来源（Netflix 官方公开 TSV，每周更新）：
 - https://www.netflix.com/tudum/top10/data/all-weeks-global.tsv
@@ -14,38 +32,100 @@ import re
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from apscheduler.triggers.interval import IntervalTrigger
-from fastapi import Body
 
-from app.chain.subscribe import SubscribeChain
-from app.db.oper.mediaserver import MediaServerOper
-from app.db.oper.subscribe import SubscribeOper
-from app.db.oper.transferhistory import TransferHistoryOper
-from app.modules.themoviedb.tmdbapi import TmdbApi
 from app.plugins import _PluginBase
-from app.sdk.config import settings
-from app.sdk.events import Event, eventmanager
-from app.sdk.logging import logger
-from app.sdk.network import RequestUtils
-from app.schemas.types import EventType, MediaType
+from app.schemas.types import MediaType
 
-from .scraper import (
-    CATEGORY_MAP,
-    CATEGORY_ORDER,
-    CATEGORY_ZH,
-    COMMON_COUNTRIES,
-    country_display_name,
-    extract_latest,
-    format_count,
-)
+# ─── 宿主导入：V3 优先，V2 回退 ───
+
+try:
+    from app.sdk.config import settings
+except ImportError:  # MoviePilot V2
+    from app.core.config import settings  # type: ignore
+
+try:
+    from app.sdk.logging import logger
+except ImportError:  # MoviePilot V2
+    from app.log import logger  # type: ignore
+
+try:
+    from app.sdk.network import RequestUtils
+except ImportError:  # MoviePilot V2
+    from app.utils.http import RequestUtils  # type: ignore
+
+try:
+    from app.chain.subscribe import SubscribeChain
+except Exception:
+    SubscribeChain = None
+
+try:
+    from app.modules.themoviedb.tmdbapi import TmdbApi
+except Exception:
+    TmdbApi = None
+
+try:
+    from app.db.oper.subscribe import SubscribeOper
+except Exception:
+    try:
+        from app.db.subscribe_oper import SubscribeOper  # type: ignore
+    except Exception:
+        SubscribeOper = None
+
+try:
+    from app.db.oper.mediaserver import MediaServerOper
+except Exception:
+    try:
+        from app.db.media_oper import MediaOper as MediaServerOper  # type: ignore
+    except Exception:
+        try:
+            from app.db.mediaserver_oper import MediaServerOper  # type: ignore
+        except Exception:
+            MediaServerOper = None
+
+try:
+    from app.db.oper.transferhistory import TransferHistoryOper
+except Exception:
+    try:
+        from app.db.transferhistory_oper import TransferHistoryOper  # type: ignore
+    except Exception:
+        TransferHistoryOper = None
+
+try:
+    from app.sdk.events import Event, eventmanager
+except Exception:
+    try:
+        from app.core.event import Event, eventmanager  # type: ignore
+    except Exception:
+        Event = None
+
+        class _NullEventManager:
+            """eventmanager 缺失时的空实现，保证装饰器可用。"""
+
+            @staticmethod
+            def register(*_args, **_kwargs):
+                def _decorator(func):
+                    return func
+
+                return _decorator
+
+        eventmanager = _NullEventManager()  # type: ignore
+
+try:
+    from app.schemas.types import EventType
+except ImportError:
+    EventType = None  # type: ignore
 
 try:
     from app.schemas.types import MessageType
-except ImportError:  # 兼容旧版本
-    from app.schemas import NotificationType as MessageType  # type: ignore
+except ImportError:
+    try:
+        from app.schemas import NotificationType as MessageType  # type: ignore
+    except ImportError:
+        MessageType = None  # type: ignore
 
 
 def _create_meta_info(title: str, mtype: MediaType):
@@ -57,16 +137,16 @@ def _create_meta_info(title: str, mtype: MediaType):
     优先使用 pydantic 版（与 MaoyanDianYing 等参考插件一致），失败兜底用函数版。
     """
     meta = None
-    last_err: Exception | None = None
-    # 优先 V3 pydantic 版（字段名 name= / type= 兼容老代码）
+    last_err: Optional[Exception] = None
     try:
         from app.schemas import MetaInfo as _MetaInfo
+
         meta = _MetaInfo(name=title, type=mtype)
     except Exception as e:
         last_err = e
-        # 兜底 V3 函数版（必传 title=，字段 mtype=）
         try:
-            from app.sdk.media import MetaInfo as _MetaInfo
+            from app.sdk.media import MetaInfo as _MetaInfo  # type: ignore
+
             meta = _MetaInfo(title=title, mtype=mtype)
         except Exception as e2:
             last_err = e2
@@ -89,12 +169,196 @@ def _create_meta_info(title: str, mtype: MediaType):
     return meta
 
 
+# ─── TSV 解析与格式化引擎 ───
+
+CATEGORY_MAP = {
+    "tv_en": "TV (English)",
+    "tv_nonen": "TV (Non-English)",
+    "film_en": "Films (English)",
+    "film_nonen": "Films (Non-English)",
+    "tv": "TV",
+    "film": "Films",
+}
+
+CATEGORY_MAP_INV = {
+    "TV (English)": "tv_en",
+    "TV (Non-English)": "tv_nonen",
+    "Films (English)": "film_en",
+    "Films (Non-English)": "film_nonen",
+    "TV": "tv",
+    "Films": "film",
+    "Film": "film",
+}
+
+CATEGORY_ZH = {
+    "tv_en": "剧集（英语）",
+    "tv_nonen": "剧集（非英语）",
+    "film_en": "电影（英语）",
+    "film_nonen": "电影（非英语）",
+    "tv": "剧集 TOP 10",
+    "film": "电影 TOP 10",
+}
+CATEGORY_ORDER = ["tv_en", "tv_nonen", "film_en", "film_nonen"]
+CATEGORY_ORDER_COUNTRY = ["tv", "film"]
+
+COUNTRY_ZH = {
+    "Australia": "澳大利亚", "United States": "美国", "United Kingdom": "英国", "Canada": "加拿大",
+    "New Zealand": "新西兰", "Japan": "日本", "South Korea": "韩国", "Taiwan": "中国台湾", "Hong Kong": "中国香港",
+    "Singapore": "新加坡", "Malaysia": "马来西亚", "Thailand": "泰国", "Philippines": "菲律宾", "Vietnam": "越南",
+    "Indonesia": "印度尼西亚", "India": "印度", "France": "法国", "Germany": "德国", "Spain": "西班牙",
+    "Italy": "意大利", "Netherlands": "荷兰", "Poland": "波兰", "Turkey": "土耳其", "Brazil": "巴西",
+    "Mexico": "墨西哥", "Argentina": "阿根廷", "Colombia": "哥伦比亚", "Chile": "智利", "Saudi Arabia": "沙特阿拉伯",
+    "United Arab Emirates": "阿联酋", "Egypt": "埃及", "Nigeria": "尼日利亚", "Kenya": "肯尼亚", "South Africa": "南非",
+    "Israel": "以色列", "Sweden": "瑞典", "Norway": "挪威", "Denmark": "丹麦", "Finland": "芬兰", "Ireland": "爱尔兰",
+    "Belgium": "比利时", "Switzerland": "瑞士", "Austria": "奥地利", "Portugal": "葡萄牙", "Greece": "希腊",
+    "Czech Republic": "捷克", "Romania": "罗马尼亚", "Hungary": "匈牙利", "Ukraine": "乌克兰", "Russia": "俄罗斯",
+}
+
+
+def to_int(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    digits = re.sub(r"[^\d]", "", str(value))
+    return int(digits) if digits else 0
+
+
+def format_count(n: Optional[int]) -> str:
+    if not n or n <= 0:
+        return ""
+    if n >= 100_000_000:
+        return f"{n / 100_000_000:.1f}亿"
+    if n >= 10_000:
+        return f"{n / 10_000:.0f}万"
+    return str(n)
+
+
+def extract_clean_season(season_raw: str) -> Tuple[str, Optional[int]]:
+    """把 Netflix 的 season_title 规整成「第N季」并取出季号。"""
+    s = str(season_raw or "").strip()
+    if not s or s.upper() == "N/A":
+        return "", None
+    m = re.search(r"Season\s*(\d+)", s, re.IGNORECASE) or re.search(r"第\s*(\d+)\s*季", s)
+    if m:
+        num = int(m.group(1))
+        return f"第{num}季", num
+    if re.search(r"Limited\s*Series", s, re.IGNORECASE) or "限定" in s:
+        return "限定剧", 1
+    return "", None
+
+
+def country_match(row_country: str, want: str) -> bool:
+    rc = str(row_country or "").strip()
+    w = str(want or "").strip()
+    if not w:
+        return True
+    if not rc:
+        return False
+    if rc == w or rc.lower() == w.lower():
+        return True
+    return w.lower() in rc.lower() or rc.lower() in w.lower()
+
+
+def country_display_name(country: str) -> str:
+    zh = COUNTRY_ZH.get(country)
+    return f"{zh}（{country}）" if zh else country
+
+
+def parse_tsv(text: str) -> Tuple[List[Dict[str, str]], List[str]]:
+    rows: List[Dict[str, str]] = []
+    countries: List[str] = []
+    if not text:
+        return rows, countries
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return rows, countries
+    header = [h.strip() for h in lines[0].split("\t")]
+    if "show_title" not in header or "weekly_rank" not in header:
+        raise ValueError(f"TSV 表头异常，缺少必需列：{header}")
+    country_seen = set()
+    ncols = len(header)
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < ncols:
+            parts += [""] * (ncols - len(parts))
+        row = {header[i]: parts[i].strip() for i in range(ncols)}
+        if not row.get("show_title"):
+            continue
+        cn = row.get("country_name", "")
+        if cn and cn not in country_seen:
+            country_seen.add(cn)
+            countries.append(cn)
+        rows.append(row)
+    countries.sort()
+    return rows, countries
+
+
+def extract_latest(
+    text: str, country: Optional[str] = None, categories: Optional[List[str]] = None
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """从 TSV 里取出「最新一周」的榜单条目，并按分类顺序排好。"""
+    rows, countries = parse_tsv(text)
+    if not rows:
+        return [], countries
+
+    if country is not None:
+        wanted_cats = {"tv", "film"}
+        target_order = CATEGORY_ORDER_COUNTRY
+    else:
+        wanted_cats = set(categories or CATEGORY_ORDER)
+        target_order = CATEGORY_ORDER
+
+    filtered = []
+    latest_week: Dict[str, str] = {}
+    for row in rows:
+        raw_cat = row.get("category", "")
+        cat_key = CATEGORY_MAP_INV.get(raw_cat)
+        if not cat_key or cat_key not in wanted_cats:
+            continue
+        if country is not None and not country_match(row.get("country_name", ""), country):
+            continue
+        week = row.get("week", "")
+        if week > latest_week.get(cat_key, ""):
+            latest_week[cat_key] = week
+        filtered.append(row)
+
+    items = []
+    for row in filtered:
+        cat_key = CATEGORY_MAP_INV.get(row.get("category", ""))
+        if not cat_key or row.get("week", "") != latest_week.get(cat_key, ""):
+            continue
+        items.append({
+            "rank": to_int(row.get("weekly_rank")) or 0,
+            "name": row.get("show_title", "").strip(),
+            "season": row.get("season_title", "").strip(),
+            "category": cat_key,
+            "category_name": CATEGORY_MAP.get(cat_key, row.get("category", "")),
+            "category_zh": CATEGORY_ZH.get(cat_key, cat_key),
+            "mtype": "MOVIE" if (cat_key.startswith("film") or cat_key == "film") else "TV",
+            "week": row.get("week", ""),
+            "views": to_int(row.get("weekly_views")),
+            "hours_viewed": to_int(row.get("weekly_hours_viewed")),
+            "weeks_in_top10": to_int(row.get("cumulative_weeks_in_top_10")) or 0,
+            "tmdbid": 0, "poster": "", "year": "", "zh_name": "", "status": "",
+        })
+
+    items.sort(key=lambda x: (target_order.index(x["category"]) if x["category"] in target_order else 99, x["rank"]))
+    return items, countries
+
+
+# ─── TMDB 文本过滤与匹配算法 ───
+
 # Netflix 榜单名里常见的副标题后缀：Season X / Part X / Chapter X / Vol X / Book X / (YYYY)
 _NETFLIX_SUFFIX_RE = re.compile(
     r"\s*[,:]\s*(?:Season|Part|Chapter|Vol\.?|Volume|Book|Series|Film|Movie|Collection)\s+\d+\b.*$",
     re.IGNORECASE,
 )
 _NETFLIX_YEAR_RE = re.compile(r"\s*\(\d{4}\)\s*$")
+
+_TMDB_LOOSE_RECENT_DAYS = 730  # 宽松兜底时判定"近期发行"的窗口：Netflix 周榜以新片为主
 
 
 def _clean_netflix_title(title: str) -> str:
@@ -110,15 +374,10 @@ def _normalize_title_for_compare(t: str) -> str:
     """忽略大小写/空白/常见标点，用于"完全一致"匹配。"""
     if not t:
         return ""
-    # 去掉所有非字母数字字符，转小写；中文等非拉丁字符保留
     return re.sub(r"[\s\-_:'\",.!?()\[\]{}&/\\|+@#$%^*~`]", "", t).lower()
 
 
-_TMDB_LOOSE_RECENT_DAYS = 730  # 宽松兜底时判定"近期发行"的窗口：Netflix 周榜以新片为主
-
-
 def _as_float(value: Any) -> float:
-    """把 TMDB 返回的数值字段安全转成 float。"""
     try:
         return float(value)
     except (TypeError, ValueError):
@@ -150,10 +409,6 @@ def _pick_best_tmdb_match(
 
     strict=True 时只做 1~4 的"标题确实对得上"判断，不做第 5 步兜底，
     避免把毫不相关的热门结果当成目标（例如 "The Gentlemen" 命中 "The Gentlemen's Hentai Club"）。
-
-    第 5 步的"近期 + 更热门"替换规则，针对的是这类真实错误：
-      "The Secret Woman" 的相关性第一条是 2015 年的 Shakespeare's Mother，
-      而正确的《她的秘密人生》(2026-08-28) 排在第二条且热度高出一个量级。
     """
     if not items:
         return 0
@@ -185,16 +440,10 @@ def _pick_best_tmdb_match(
                 best_diff, best_id = diff, int(it.get("id") or 0)
         return best_id
 
-    # 3) original 互为子串（处理 Netflix 加了 ": Season 2" 等副标题）
-    hit = substring_hit(original_field)
-    if hit:
+    # 3) / 4) original 与本地化标题互为子串
+    hit = substring_hit(original_field) or substring_hit(title_field)
+    if hit or strict:
         return hit
-    # 4) 本地化 title 互为子串
-    hit = substring_hit(title_field)
-    if hit:
-        return hit
-    if strict:
-        return 0
 
     # 5) 宽松兜底：TMDB 相关性第一条为基准，只被"更近期发行且更热门"的候选顶替
     pool = [it for it in items if it.get("poster_path")] or list(items)
@@ -215,8 +464,10 @@ class TmdbHelper:
     """TMDB 数据辅助器（使用 MoviePilot 内置 TMDB API）。"""
 
     @staticmethod
-    def api() -> TmdbApi:
+    def api() -> Optional[TmdbApi]:
         """构造 TmdbApi，兼容不同版本的构造签名。"""
+        if not TmdbApi:
+            return None
         try:
             return TmdbApi(language="zh")
         except TypeError:
@@ -234,49 +485,50 @@ class TmdbHelper:
         return f"/api/v1/system/img/1?imgurl=https://image.tmdb.org/t/p/w500{poster_path}"
 
 
+# ─── 插件主类 ───
+
+
 class NetflixTop10(_PluginBase):
     """网飞排行榜插件主类：抓取 Netflix 官方周榜 + TMDB 识别 + 一键订阅 + 新上榜提醒。"""
 
     plugin_name = "网飞排行榜"
     plugin_desc = (
-        "Netflix（Tudum Top 10）官方周榜订阅：全球/中国香港/美国/韩国/日本五榜一键切换，"
-        "剧集/电影四分类，TMDB 识别，海报墙一键订阅，新上榜提醒，支持自动订阅。"
+        "Netflix（Tudum Top 10）官方周榜：支持动态自选地区一键切换、仪表盘大屏挂载、"
+        "精准识别分季订阅，海报墙直达站内详情页。"
     )
     plugin_icon = "https://upload.wikimedia.org/wikipedia/commons/thumb/0/08/Netflix_2015_logo.svg/512px-Netflix_2015_logo.svg.png"
-    plugin_version = "1.1.3"
-    plugin_author = "hongyu7314"
+    plugin_version = "1.1.21"
+    plugin_author = "hongyu7314, shenche"
     author_url = "https://github.com/hongyu7314"
     plugin_config_prefix = "netflixtop10_"
-    plugin_order = 51
+    plugin_order = 26
     auth_level = 1
 
     _enabled = False
-    _cache_key = "netflixtop10_rank"
+    _show_dashboard = True
     _countries_key = "netflixtop10_countries"
     _prev_key = "netflixtop10_prev"
     _notified_key = "netflixtop10_notified"
     _refresh_interval = 6
     _fetch_lock = threading.Lock()
-    # 当前页面展示的地区 scope（独立于 plugin_config["rank_scope"]，
-    # 便于详情页快速切换而无需写入表单配置；详见 switch_region 接口）。
     _view_scope = "global"
 
-    # ─── 快捷地区预设（详情页顶部一排按钮）───
-    # value 为插件内统一 scope 标识：
-    #   "global"   = 全球榜（使用 all-weeks-global.tsv）
-    #   其余字符串 = 国家/地区榜（使用 all-weeks-countries.tsv，按 country_match 模糊匹配）
-    PRESET_REGIONS: List[Dict[str, str]] = [
-        {"value": "global",        "label": "全球",   "icon": "mdi-earth"},
-        {"value": "Hong Kong",     "label": "中国香港", "icon": "mdi-flag-variant"},
-        {"value": "United States", "label": "美国",   "icon": "mdi-flag-variant"},
-        {"value": "South Korea",   "label": "韩国",   "icon": "mdi-flag-variant"},
-        {"value": "Japan",         "label": "日本",   "icon": "mdi-flag-variant"},
-    ]
+    _raw_tsv_cache: Dict[str, Any] = {}
 
-    _tmdb_cache_ttl = 7 * 86400       # TMDB 搜索缓存 7 天
+    # 缓存 TTL
+    _tmdb_cache_ttl = 7 * 86400       # TMDB 识别缓存 7 天
     _detail_cache_ttl = 7 * 86400     # TMDB 详情缓存 7 天
     _status_cache_ttl = 1800          # 订阅/入库状态缓存 30 分钟
     _countries_cache_ttl = 7 * 86400  # 国家列表缓存 7 天
+    _raw_tsv_ttl = 6 * 3600           # 原始 TSV 内存缓存 6 小时
+
+    PRESET_REGIONS: List[Dict[str, str]] = [
+        {"value": "global",        "label": "全球",     "icon": "mdi-earth"},
+        {"value": "Hong Kong",     "label": "中国香港", "icon": "mdi-flag-variant"},
+        {"value": "United States", "label": "美国",     "icon": "mdi-flag-variant"},
+        {"value": "South Korea",   "label": "韩国",     "icon": "mdi-flag-variant"},
+        {"value": "Japan",         "label": "日本",     "icon": "mdi-flag-variant"},
+    ]
 
     # 数据源候选（按优先级依次尝试）
     GLOBAL_URLS = [
@@ -297,33 +549,73 @@ class NetflixTop10(_PluginBase):
         "Referer": "https://www.netflix.com/tudum/top10",
     }
 
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        return "vuetify", ""
+
+    # ─── 仪表盘大屏挂载 ───
+
+    def get_dashboard_meta(self) -> List[Dict[str, str]]:
+        if not self.get_state() or not getattr(self, "_show_dashboard", True):
+            return []
+        return [{"key": "netflixtop10", "name": "网飞热播周榜"}]
+
+    def get_dashboard(self, key: str = "netflixtop10", **kwargs):
+        if not self.get_state() or key not in ("", "netflixtop10") or not getattr(self, "_show_dashboard", True):
+            return None
+        full_page = self.get_page(is_dashboard=True)
+        return (
+            {"cols": 12, "sm": 12, "md": 12, "lg": 12},
+            {
+                "title": f"Netflix Top 10 · {country_display_name(self._view_scope)}",
+                "subtitle": "官方每周热播排行（支持鼠标滚轮上下翻阅）",
+                "refresh": 3600,
+                "border": True,
+            },
+            full_page,
+        )
+
+    def _get_scope_cache_key(self, scope: str) -> str:
+        """按地区分桶缓存榜单，切地区时可直接命中已抓取的缓存。"""
+        safe_scope = re.sub(r"[^a-zA-Z0-9_]", "_", scope)
+        return f"netflixtop10_rank_{safe_scope}"
+
     # ─── 生命周期 ───
 
     def init_plugin(self, config: dict | None = None) -> None:
         config = config or {}
         self._enabled = bool(config.get("enabled", False))
+        self._show_dashboard = bool(config.get("show_dashboard", True))
         self._rank_scope = str(config.get("rank_scope", "global") or "global").strip() or "global"
-        # 恢复详情页上次切换的地区 scope（独立于表单配置）
-        self._view_scope = self._rank_scope
-        try:
+
+        # 详情页展示的地区 scope 独立于表单配置：表单里的「默认榜单范围」变更时才重置
+        last_configured_scope = self.get_data("netflixtop10_cfg_scope")
+        if last_configured_scope != self._rank_scope:
+            self._view_scope = self._rank_scope
+            self.save_data("netflixtop10_view_scope", {"scope": self._view_scope, "ts": time.time()})
+            self.save_data("netflixtop10_cfg_scope", self._rank_scope)
+        else:
             cached_view = self.get_data("netflixtop10_view_scope")
             if isinstance(cached_view, dict) and cached_view.get("scope"):
                 self._view_scope = str(cached_view["scope"]).strip() or self._rank_scope
-        except Exception:
-            pass
+            else:
+                self._view_scope = self._rank_scope
+
         cats = config.get("media_categories")
         self._media_categories = [c for c in (cats or []) if c in CATEGORY_MAP] or list(CATEGORY_ORDER)
         self._refresh_interval = int(config.get("refresh_interval", 6) or 6)
         self._reminder_enabled = bool(config.get("reminder_enabled", False))
         self._reminder_msgtype = str(config.get("reminder_msgtype", "Plugin") or "Plugin")
         self._auto_subscribe = bool(config.get("auto_subscribe", False))
-        self._subscribe_oper = SubscribeOper()
-        self._media_oper = MediaServerOper()
-        self._transfer_oper = TransferHistoryOper()
+
+        self._subscribe_oper = SubscribeOper() if SubscribeOper else None
+        self._media_oper = MediaServerOper() if MediaServerOper else None
+        self._transfer_oper = TransferHistoryOper() if TransferHistoryOper else None
+
         logger.info(
-            "【网飞排行】插件初始化：enabled=%s, scope=%s, view_scope=%s, categories=%s, interval=%sh",
+            "【网飞排行】插件初始化：enabled=%s, rank_scope=%s, view_scope=%s, categories=%s, interval=%sh, dashboard=%s",
             self._enabled, self._rank_scope, self._view_scope,
-            self._media_categories, self._refresh_interval,
+            self._media_categories, self._refresh_interval, self._show_dashboard,
         )
 
         if config.get("run_once_flag"):
@@ -333,21 +625,15 @@ class NetflixTop10(_PluginBase):
             self.update_config({**config, "run_once_flag": False})
 
         if self._enabled:
-            cached = self.get_data(self._cache_key)
-            # 如果上次详情页选定的地区跟缓存 scope 不一致（容器重启后常见），
-            # 启动时主动抓一次 view_scope 的数据
-            target_scope = self._view_scope
-            scope_mismatch = (not cached or not isinstance(cached, dict)
-                              or not cached.get("rows")
-                              or cached.get("scope") != target_scope)
-            if scope_mismatch:
+            cached = self.get_data(self._get_scope_cache_key(self._view_scope))
+            if not cached or not isinstance(cached, dict) or not cached.get("rows"):
                 threading.Thread(
                     target=self._run_refresh_safe,
-                    kwargs={"notify": False, "scope": target_scope},
+                    kwargs={"notify": False, "scope": self._view_scope},
                     name="NetflixTop10.InitialRefresh",
                     daemon=True,
                 ).start()
-            # 后台刷新国家列表（低频，7 天一次）
+            # 后台刷新国家列表（低频，7 天一次），供配置表单选择地区
             threading.Thread(
                 target=self._refresh_country_list, name="NetflixTop10.CountryList", daemon=True
             ).start()
@@ -356,10 +642,10 @@ class NetflixTop10(_PluginBase):
         return self._enabled
 
     @staticmethod
-    def get_command() -> list[dict[str, Any]]:
+    def get_command() -> List[Dict[str, Any]]:
         return []
 
-    def get_service(self) -> list[dict]:
+    def get_service(self) -> List[dict]:
         """插件启用时注册周期刷新任务。"""
         if not self.get_state():
             return []
@@ -379,43 +665,19 @@ class NetflixTop10(_PluginBase):
 
     # ─── API 注册 ───
 
-    def get_api(self) -> list[dict[str, Any]]:
+    def get_api(self) -> List[Dict[str, Any]]:
         return [
-            {
-                "path": "/subscribe",
-                "endpoint": self.add_subscribe,
-                "methods": ["GET"],
-                "summary": "添加订阅",
-            },
-            {
-                "path": "/run-once",
-                "endpoint": self.run_once,
-                "methods": ["GET"],
-                "summary": "立即抓取一次",
-            },
-            {
-                "path": "/get-cache",
-                "endpoint": self.get_cache,
-                "methods": ["GET"],
-                "summary": "获取缓存数据",
-            },
-            {
-                "path": "/clear-cache",
-                "endpoint": self.clear_cache,
-                "methods": ["GET"],
-                "summary": "清理插件缓存",
-            },
-            {
-                "path": "/switch-region",
-                "endpoint": self.switch_region,
-                "methods": ["GET"],
-                "summary": "切换详情页展示的地区榜单（全球/中国香港/美国/韩国/日本）",
-            },
+            {"path": "/subscribe", "endpoint": self.add_subscribe, "methods": ["GET"], "summary": "添加订阅"},
+            {"path": "/run-once", "endpoint": self.run_once, "methods": ["GET"], "summary": "立即抓取一次"},
+            {"path": "/get-cache", "endpoint": self.get_cache, "methods": ["GET"], "summary": "获取缓存数据"},
+            {"path": "/clear-cache", "endpoint": self.clear_cache, "methods": ["GET"], "summary": "清理插件缓存"},
+            {"path": "/switch-region", "endpoint": self.switch_region, "methods": ["GET"],
+             "summary": "切换详情页展示的地区榜单（全球/中国香港/美国/韩国/日本）"},
         ]
 
     # ─── 配置表单 ───
 
-    def get_form(self) -> tuple[list[dict], dict[str, Any]]:
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         # 榜单范围：全球 + 已缓存的国家列表（首次启用后自动获取）
         scope_items = [{"title": "全球", "value": "global"}]
         try:
@@ -425,6 +687,8 @@ class NetflixTop10(_PluginBase):
                     scope_items.append({"title": country_display_name(c), "value": c})
         except Exception:
             pass
+
+        msgtype_items = [{"title": item.value, "value": item.name} for item in MessageType] if MessageType else []
 
         return [
             {
@@ -436,9 +700,11 @@ class NetflixTop10(_PluginBase):
                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                                 {"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}]},
                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                                {"component": "VSwitch", "props": {"model": "reminder_enabled", "label": "新上榜提醒"}}]},
+                                {"component": "VSwitch", "props": {
+                                    "model": "show_dashboard", "label": "启用首页仪表盘展现",
+                                    "hint": "开启后可在首页配置中添加大屏组件", "persistent-hint": True}}]},
                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                                {"component": "VSwitch", "props": {"model": "auto_subscribe", "label": "自动订阅新上榜"}}]},
+                                {"component": "VSwitch", "props": {"model": "reminder_enabled", "label": "新上榜提醒"}}]},
                         ],
                     },
                     {
@@ -447,7 +713,7 @@ class NetflixTop10(_PluginBase):
                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                                 {"component": "VSelect", "props": {
                                     "model": "rank_scope",
-                                    "label": "榜单范围",
+                                    "label": "默认榜单范围",
                                     "variant": "outlined", "density": "compact",
                                     "items": scope_items,
                                 }}]},
@@ -466,12 +732,8 @@ class NetflixTop10(_PluginBase):
                                     ],
                                 }}]},
                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                                {"component": "VSelect", "props": {
-                                    "model": "reminder_msgtype",
-                                    "label": "消息类型",
-                                    "variant": "outlined", "density": "compact",
-                                    "items": [{"title": item.value, "value": item.name} for item in MessageType],
-                                }}]},
+                                {"component": "VSwitch", "props": {
+                                    "model": "auto_subscribe", "label": "自动订阅新上榜", "color": "primary"}}]},
                         ],
                     },
                     {
@@ -480,7 +742,7 @@ class NetflixTop10(_PluginBase):
                             {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                                 {"component": "VSelect", "props": {
                                     "model": "media_categories",
-                                    "label": "榜单分类",
+                                    "label": "全球榜单分类",
                                     "multiple": True, "chips": True,
                                     "variant": "outlined", "density": "compact",
                                     "items": [
@@ -489,6 +751,13 @@ class NetflixTop10(_PluginBase):
                                         {"title": CATEGORY_ZH["film_en"], "value": "film_en"},
                                         {"title": CATEGORY_ZH["film_nonen"], "value": "film_nonen"},
                                     ],
+                                }}]},
+                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                                {"component": "VSelect", "props": {
+                                    "model": "reminder_msgtype",
+                                    "label": "消息类型",
+                                    "variant": "outlined", "density": "compact",
+                                    "items": msgtype_items,
                                 }}]},
                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                                 {"component": "VSwitch", "props": {"model": "run_once_flag", "label": "保存后立即运行一次"}}]},
@@ -503,7 +772,7 @@ class NetflixTop10(_PluginBase):
                                 }, "text": (
                                     "数据来自 Netflix 官方 Tudum Top 10 周榜（每周二更新）；开启「新上榜提醒」后，"
                                     "每周榜单更新时推送新上榜片目并标注订阅状态；开启「自动订阅新上榜」会对新上榜且未订阅/未入库的片目自动添加订阅。"
-                                    "「榜单范围」仅决定默认抓取的地区；详情页顶部支持 5 个快捷地区一键切换（全球/中国香港/美国/韩国/日本），"
+                                    "「默认榜单范围」仅决定默认抓取的地区；详情页顶部支持全球/中国香港/美国/韩国/日本五个快捷地区一键切换，"
                                     "切换后立即触发后台抓取（约 1-2 分钟）。"
                                     "国家榜单需下载较大数据文件，如获取失败请检查网络（可能需要代理）。"
                                 )}]},
@@ -513,6 +782,7 @@ class NetflixTop10(_PluginBase):
             }
         ], {
             "enabled": False,
+            "show_dashboard": True,
             "rank_scope": "global",
             "media_categories": list(CATEGORY_ORDER),
             "refresh_interval": 6,
@@ -524,153 +794,13 @@ class NetflixTop10(_PluginBase):
 
     # ─── 详情页 ───
 
-    def get_page(self) -> list[dict]:
-        cached = self.get_data(self._cache_key)
-        if not self.get_state():
-            return [self._alert("插件未启用，请先在设置中启用。", "info")]
-        if not cached or not isinstance(cached, dict) or not cached.get("rows"):
-            return [self._alert("暂无数据，首次启用会自动抓取，请稍后刷新页面；也可在设置中打开「保存后立即运行一次」。", "info")]
-
-        # ─── 当前页面 scope 与缓存 scope 解耦 ───
-        # 详情页支持 5 个快捷地区（全球/中国香港/美国/韩国/日本）。
-        # 缓存里的 scope 可能还是旧地区：若 view_scope 与 cache.scope 不同，
-        # 给出"切换中"提示并自动后台抓取新地区；不等抓取完成，先渲染旧缓存避免页面空白。
-        view_scope = getattr(self, "_view_scope", "global") or "global"
-        cache_scope = cached.get("scope") or "global"
-        cache_mismatched = view_scope != cache_scope
-
-        rows = cached.get("rows", [])
-        scope_text = "全球" if cache_scope == "global" else country_display_name(cache_scope)
-        view_text = "全球" if view_scope == "global" else country_display_name(view_scope)
-        header_text = (
-            f"榜单范围：{scope_text} ｜ 数据周期：{cached.get('week', '未知')} ｜ "
-            f"共 {len(rows)} 条 ｜ 最后刷新：{cached.get('update_time', '未知')}"
-        )
-
-        contents: list[dict] = []
-
-        # ① 快捷地区切换条（5 个 toggle 按钮）
-        contents.append(self._render_region_switcher(view_scope))
-
-        # ② 顶部信息条 + 操作按钮
-        contents.append({
-            "component": "VRow",
-            "props": {"class": "align-center mb-2", "no-gutters": True},
-            "content": [
-                {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [
-                    {"component": "VAlert",
-                     "props": {"type": "info" if cache_mismatched else "success",
-                               "variant": "tonal", "density": "compact"},
-                     "text": (
-                         header_text if not cache_mismatched else
-                         f"已切换至「{view_text}」榜，正在后台抓取（约 1-2 分钟），"
-                         f"抓取完成前展示上次缓存：{scope_text} {cached.get('week', '')}"
-                     )}]},
-                {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                    {"component": "div", "props": {"class": "d-flex justify-end ga-2"},
-                     "content": [
-                         {"component": "VBtn",
-                          "props": {"size": "small", "color": "primary", "variant": "tonal",
-                                    "text": "立即刷新"},
-                          "events": {"click": {"api": "plugin/NetflixTop10/run-once",
-                                               "method": "get",
-                                               "params": {"apikey": settings.API_TOKEN}}}},
-                         {"component": "VBtn",
-                          "props": {"size": "small", "color": "warning", "variant": "tonal",
-                                    "text": "清理缓存"},
-                          "events": {"click": {"api": "plugin/NetflixTop10/clear-cache",
-                                               "method": "get",
-                                               "params": {"apikey": settings.API_TOKEN}}}},
-                     ]}]},
-            ],
-        })
-
-        # ③ 每个分类一张海报墙
-        for cat in CATEGORY_ORDER:
-            cat_rows = [r for r in rows if r.get("category") == cat]
-            if not cat_rows:
-                continue
-            contents.append(self._render_category_section(cat, cat_rows, cached.get("week", "")))
-
-        return contents
-
-    def _render_region_switcher(self, current: str) -> dict:
-        """渲染详情页顶部 5 个快捷地区按钮。"""
-        btn_items: list[dict] = []
-        for region in self.PRESET_REGIONS:
-            value = region["value"]
-            is_active = (value == current)
-            btn_items.append({
-                "component": "VBtn",
-                "props": {
-                    "size": "small",
-                    "variant": "elevated" if is_active else "tonal",
-                    "color": "primary" if is_active else "default",
-                    "class": "ma-1",
-                    "prepend-icon": region["icon"],
-                    "text": region["label"],
-                },
-                "events": ({"click": {
-                    "api": "plugin/NetflixTop10/switch-region",
-                    "method": "get",
-                    "params": {"scope": value, "apikey": settings.API_TOKEN},
-                }} if not is_active else {}),
-            })
-        return {
-            "component": "VCard",
-            "props": {"class": "mb-3", "variant": "outlined"},
-            "content": [
-                {"component": "VCardText", "props": {"class": "pa-3"}, "content": [
-                    {"component": "div", "props": {"class": "d-flex align-center flex-wrap ga-1"},
-                     "content": [
-                         {"component": "span",
-                          "props": {"class": "text-subtitle-2 mr-3 font-weight-bold"},
-                          "text": "切换榜单地区："},
-                         *btn_items,
-                     ]},
-                ]},
-            ],
-        }
-
-    def _render_category_section(self, cat: str, cat_rows: list, week: str) -> dict:
-        """渲染单个分类的海报墙（响应式 6/4/3/2 列网格）。"""
-        cards: list[dict] = []
-        for item in cat_rows:
-            cards.append({
-                "component": "VCol",
-                "props": {"cols": 6, "sm": 4, "md": 3, "lg": 2},
-                "content": [self._render_poster_card(item)],
-            })
-
-        return {
-            "component": "VCard",
-            "props": {"class": "mb-4"},
-            "content": [
-                {"component": "VCardTitle", "props": {"class": "d-flex align-center text-subtitle-1 pb-2"},
-                 "content": [
-                     {"component": "VIcon", "props": {"size": "small", "class": "mr-2"},
-                      "text": "mdi-fire"},
-                     {"component": "span", "text": f"{CATEGORY_ZH.get(cat, cat)} · {week}"},
-                     {"component": "VSpacer"},
-                     {"component": "VChip", "props": {"size": "x-small", "color": "primary",
-                                                      "variant": "tonal"},
-                      "text": f"TOP {len(cat_rows)}"},
-                 ]},
-                {"component": "VDivider"},
-                {"component": "VCardText", "props": {"class": "pa-3"}, "content": [
-                    {"component": "VRow", "props": {"no-gutters": True, "dense": True},
-                     "content": cards},
-                ]},
-            ],
-        }
-
     def _render_poster_card(self, item: dict) -> dict:
-        """渲染单个海报卡片：海报 + 状态徽章 + 标题 + 订阅按钮。
+        """渲染单个海报卡片：海报 + 排名/季数徽章 + 状态条 + 标题 + 订阅按钮。
 
         结构（很重要）：
           VCard
             ├─ <a href="#/media?...">   ← 只有"海报 + 文字"是跳详情的热区
-            │    ├─ 海报区（含排名/状态徽章）
+            │    ├─ 海报区（含排名/季数/状态徽章）
             │    └─ 标题/副标题/观看数据
             └─ 订阅按钮（在 <a> 之外）
 
@@ -685,47 +815,35 @@ class NetflixTop10(_PluginBase):
         display_name = zh_name or name
         mtype = item.get("mtype", "TV")
         year = item.get("year", "")
-        season = item.get("season", "")
-
-        # 计算订阅/入库状态（缓存 30 分钟）
-        status = item.get("status") or self._check_media_status(tmdbid, name, mtype)
-        item["status"] = status
-
-        poster = item.get("poster") or ""
-        rank = item.get("rank", 0)
-        weeks = item.get("weeks_in_top10", 0)
         views = item.get("views") or 0
         hours = item.get("hours_viewed") or 0
+        weeks = item.get("weeks_in_top10") or 0
 
-        # 状态颜色 + 文字
-        status_color_map = {
-            "影片已入库": "success",
-            "订阅已添加": "info",
-            "未添加订阅": "default",
-        }
-        status_color = status_color_map.get(status, "default")
+        season_str, season_int = extract_clean_season(item.get("season", ""))
+        card_title = f"{display_name} {season_str}".strip() if season_str else display_name
 
-        # 副标题：原名（如果有中文）/ 年份 / 季 / 上榜周数
-        sub_parts: list[str] = []
+        # 计算订阅/入库状态（30 分钟缓存）
+        status = item.get("status") or self._check_media_status(tmdbid, name, mtype)
+        item["status"] = status
+        status_color = {"影片已入库": "success", "订阅已添加": "info", "未添加订阅": "default"}.get(status, "default")
+
+        sub_parts: List[str] = []
         if zh_name and name and zh_name != name:
             sub_parts.append(name)
         if year:
             sub_parts.append(str(year))
-        if season:
-            sub_parts.append(season)
-        if weeks:
-            sub_parts.append(f"上榜{weeks}周")
         sub_line = " · ".join(sub_parts)
 
-        # 观看数据
         if views:
             views_line = f"周观看 {format_count(views)} 次"
         elif hours:
             views_line = f"周观看 {format_count(hours)} 小时"
+        elif weeks:
+            views_line = f"上榜 {weeks} 周"
         else:
             views_line = ""
 
-        # 系统详情页 URL（仅当有 TMDB ID 时可点击）
+        # 系统详情页 URL（仅当有 TMDB ID 时可点击）。
         # query 键名与 MoviePilot v3 前端 /media 路由的 props 映射一致：
         # media_source→mediaSource、media_id→mediaId、title、year、type（电影/电视剧）
         media_url = ""
@@ -737,83 +855,46 @@ class NetflixTop10(_PluginBase):
                 f"&type={quote('电影' if mtype == 'MOVIE' else '电视剧')}"
             )
 
-        # 海报区（160x240，与猫眼海报墙一致）
-        poster_inner: list[dict] = []
-        if poster:
-            poster_inner.append({
+        if item.get("poster"):
+            poster_img = {
                 "component": "VImg",
-                "props": {
-                    "src": poster,
-                    "max-width": "160",
-                    "max-height": "240",
-                    "aspect-ratio": "2/3",
-                    "cover": True,
-                    "class": "rounded netflix-poster-img",
-                    "style": "height:auto; width:100%;",
-                },
-            })
+                "props": {"src": item.get("poster"), "aspect-ratio": "2/3", "cover": True, "class": "rounded"},
+            }
         else:
-            poster_inner.append({
+            poster_img = {
                 "component": "div",
                 "props": {
                     "class": "rounded bg-grey-lighten-2 d-flex align-center justify-center",
-                    "style": "aspect-ratio:2/3; width:100%;",
+                    "style": "aspect-ratio:2/3;",
                 },
-                "content": [
-                    {"component": "VIcon", "props": {"size": "large", "color": "grey"},
-                     "text": "mdi-image-off-outline"},
-                ],
+                "content": [{"component": "VIcon", "props": {"size": "large", "color": "grey"}, "text": "mdi-image-off"}],
+            }
+
+        poster_overlay: List[dict] = [
+            {"component": "VChip",
+             "props": {"size": "x-small", "color": "primary", "variant": "elevated",
+                       "style": "position:absolute;top:6px;left:6px;z-index:2;"},
+             "text": f"No.{item.get('rank')}"},
+        ]
+        if season_str:
+            poster_overlay.append({
+                "component": "VChip",
+                "props": {"size": "x-small", "color": "purple", "variant": "elevated",
+                          "style": "position:absolute;top:6px;right:6px;z-index:2;font-weight:bold;"},
+                "text": season_str,
             })
-        # 排名标签（左上角）
-        poster_inner.insert(0, {
-            "component": "VChip",
-            "props": {
-                "size": "x-small",
-                "color": "primary",
-                "variant": "elevated",
-                "class": "netflix-rank-chip",
-                "style": "position:absolute; top:6px; left:6px; z-index:2;",
-            },
-            "text": f"No.{rank}",
-        })
-        # 状态徽章（底部）
-        poster_inner.append({
+        poster_overlay.append(poster_img)
+        poster_overlay.append({
             "component": "div",
-            "props": {
-                "class": f"netflix-status-bar text-white text-center",
-                "style": (
-                    "position:absolute; bottom:0; left:0; right:0;"
-                    f" background:var(--v-theme-{status_color}, #555);"
-                    " font-size:10px; padding:2px 0;"
-                    " border-bottom-left-radius:4px; border-bottom-right-radius:4px;"
-                ),
-            },
+            "props": {"class": "text-white text-center",
+                      "style": (f"position:absolute;bottom:0;left:0;right:0;background:var(--v-theme-{status_color}, #555);"
+                                "font-size:10px;padding:2px 0;")},
             "text": status,
         })
 
-        # 卡片信息区：标题 + 副标题 + 数据 + 订阅按钮
-        info_content: list[dict] = [
-            {"component": "div",
-             "props": {"class": "text-body-2 font-weight-bold mt-2 text-truncate",
-                       "style": "line-height:1.3;"},
-             "text": display_name or name},
-        ]
-        if sub_line:
-            info_content.append({
-                "component": "div",
-                "props": {"class": "text-caption text-medium-emphasis text-truncate"},
-                "text": sub_line,
-            })
-        if views_line:
-            info_content.append({
-                "component": "div",
-                "props": {"class": "text-caption text-medium-emphasis"},
-                "text": views_line,
-            })
-
         # 订阅按钮：未订阅且有 TMDB ID 时可点击。
         # 注意：按钮渲染在 <a> 之外（见下方卡片结构），避免点击穿透到详情页链接。
-        can_sub = (status == "未添加订阅" and tmdbid)
+        can_sub = bool(status == "未添加订阅" and tmdbid)
         if can_sub:
             btn_text, btn_color, btn_icon = "订阅", "primary", "mdi-plus-circle-outline"
         elif not tmdbid:
@@ -824,6 +905,7 @@ class NetflixTop10(_PluginBase):
             btn_text, btn_color, btn_icon = status, "success", "mdi-check-circle-outline"
         else:
             btn_text, btn_color, btn_icon = status, "default", "mdi-information-outline"
+
         sub_btn = {
             "component": "VBtn",
             "props": {
@@ -838,64 +920,68 @@ class NetflixTop10(_PluginBase):
             },
         }
         if can_sub:
+            sub_params = {"tmdbid": tmdbid, "name": name, "mtype": mtype, "apikey": settings.API_TOKEN}
+            if season_int:
+                sub_params["season"] = season_int
             sub_btn["events"] = {"click": {
                 "api": "plugin/NetflixTop10/subscribe",
                 "method": "get",
-                "params": {
-                    "tmdbid": tmdbid,
-                    "name": name,
-                    "mtype": mtype,
-                    "apikey": settings.API_TOKEN,
-                },
+                "params": sub_params,
             }}
 
-        # 卡面结构：可点击区（海报 + 文字）包在 <a> 内，订阅按钮单独成行、位于 <a> 之外
-        poster_block = {
-            "component": "div",
-            "props": {"style": "position:relative;", "class": "netflix-poster-wrap"},
-            "content": poster_inner,
-        }
-        info_block = {
-            "component": "VCardText",
-            "props": {"class": "pa-2 pt-1"},
-            "content": info_content,
-        }
-        btn_block = {
-            "component": "VCardText",
-            "props": {"class": "pa-2 pt-0"},
-            "content": [sub_btn],
-        }
+        info_items: List[dict] = [
+            {"component": "div",
+             "props": {"class": "text-body-2 font-weight-bold text-truncate", "style": "line-height:1.2;"},
+             "text": card_title},
+        ]
+        if sub_line:
+            info_items.append({
+                "component": "div",
+                "props": {"class": "text-caption text-medium-emphasis text-truncate mt-1",
+                          "style": "font-size:11px !important;"},
+                "text": sub_line,
+            })
+        if views_line:
+            info_items.append({
+                "component": "div",
+                "props": {"class": "text-caption text-medium-emphasis mt-1",
+                          "style": "font-size:11px !important;"},
+                "text": views_line,
+            })
 
-        card_body: list[dict] = []
+        card_body: List[dict] = [
+            {"component": "div", "props": {"style": "position:relative;"}, "content": poster_overlay},
+            {"component": "VCardText", "props": {"class": "pa-2 pt-1"}, "content": info_items},
+        ]
+        btn_block = {"component": "VCardText", "props": {"class": "pa-2 pt-0"}, "content": [sub_btn]}
+
+        # 卡面结构：可点击区（海报 + 文字）包在 <a> 内，订阅按钮单独成行、位于 <a> 之外
+        card_content: List[dict] = []
         if media_url:
-            card_body.append({
+            card_content.append({
                 "component": "a",
                 "props": {
                     "href": media_url,
+                    "target": "_blank",
                     "rel": "noopener noreferrer",
-                    "class": "d-block text-decoration-none text-high-emphasis netflix-poster-link",
+                    "class": "d-block text-decoration-none text-high-emphasis",
                     "style": "color:inherit;",
+                    "title": "点击在新标签页打开站内详情页",
                 },
-                "content": [poster_block, info_block],
+                "content": card_body,
             })
         else:
-            card_body.extend([poster_block, info_block])
-        card_body.append(btn_block)
+            card_content.extend(card_body)
+        card_content.append(btn_block)
 
         return {
             "component": "VCard",
-            "props": {
-                "variant": "outlined",
-                "rounded": "lg",
-                "class": "netflix-poster-card h-100",
-                "style": ("cursor:pointer; transition: transform .15s, box-shadow .15s;"
-                          if media_url else "transition: transform .15s, box-shadow .15s;"),
-            },
-            "content": card_body,
+            "props": {"variant": "outlined", "class": "h-100 netflix-card"},
+            "content": card_content,
         }
 
     def _render_item_row(self, item: dict) -> dict:
-        """渲染单个榜单条目行（保留旧版紧凑行模式，供历史兼容/未来调试使用）。"""
+        """渲染单个榜单条目行（保留紧凑行模式，供历史兼容/调试使用）。"""
         status = item.get("status") or self._check_media_status(
             item.get("tmdbid", 0), item.get("name", ""), item.get("mtype", "TV")
         )
@@ -903,40 +989,32 @@ class NetflixTop10(_PluginBase):
 
         name = item.get("name", "")
         display_name = item.get("zh_name") or name
+        season_str, _ = extract_clean_season(item.get("season", ""))
         sub_parts = []
         if item.get("zh_name") and item["zh_name"] != name:
             sub_parts.append(name)
         if item.get("year"):
             sub_parts.append(str(item["year"]))
-        if item.get("season"):
-            sub_parts.append(item["season"])
+        if season_str:
+            sub_parts.append(season_str)
         if item.get("weeks_in_top10"):
             sub_parts.append(f"上榜{item['weeks_in_top10']}周")
         sub_line = " ｜ ".join(str(p) for p in sub_parts if p)
 
         views_text = ""
         if item.get("views"):
-            views_text = f"观看\n{format_count(item['views'])}"
+            views_text = f"观看 {format_count(item['views'])}"
         elif item.get("hours_viewed"):
-            views_text = f"时长\n{format_count(item['hours_viewed'])}小时"
+            views_text = f"时长 {format_count(item['hours_viewed'])}小时"
 
         poster = item.get("poster") or ""
-        poster_col = {"component": "VCol", "props": {"cols": "auto"}, "content": [
-            {"component": "VImg", "props": {
-                "src": poster, "width": 40, "height": 60, "cover": True,
-                "class": "rounded",
-            }} if poster else {"component": "div", "props": {
-                "style": "width:40px;height:60px;", "class": "rounded bg-grey-lighten-2"}}]}
-
         status_color = {"影片已入库": "success", "订阅已添加": "info"}.get(status, "default")
-        status_chip = {"component": "VChip", "props": {
-            "size": "x-small", "variant": "tonal", "color": status_color,
-        }, "text": status}
 
-        can_sub = status == "未添加订阅" and item.get("tmdbid")
+        can_sub = bool(status == "未添加订阅" and item.get("tmdbid"))
         sub_btn = {"component": "VBtn", "props": {
-            "size": "x-small", "color": "primary", "variant": "tonal",
-            "text": "订阅", "disabled": not can_sub,
+            "size": "x-small", "color": "primary" if can_sub else "default",
+            "variant": "elevated" if can_sub else "tonal",
+            "text": "订阅" if can_sub else status, "disabled": not can_sub,
         }}
         if can_sub:
             sub_btn["events"] = {"click": {
@@ -958,19 +1036,25 @@ class NetflixTop10(_PluginBase):
                     {"component": "div", "text": str(item.get("rank", "")),
                      "props": {"class": "text-h6 text-medium-emphasis px-2",
                                "style": "min-width:32px;text-align:center;"}}]},
-                poster_col,
+                {"component": "VCol", "props": {"cols": "auto"}, "content": [
+                    {"component": "VImg", "props": {
+                        "src": poster, "width": 40, "height": 60, "cover": True, "class": "rounded"}}
+                    if poster else
+                    {"component": "div", "props": {"style": "width:40px;height:60px;",
+                                                   "class": "rounded bg-grey-lighten-2"}}]},
                 {"component": "VCol", "props": {"cols": True, "class": "px-2"}, "content": [
                     {"component": "div", "text": display_name,
                      "props": {"class": "font-weight-medium text-truncate"}},
                     {"component": "div", "text": sub_line,
-                     "props": {"class": "text-caption text-medium-emphasis text-truncate"}},
-                ]},
+                     "props": {"class": "text-caption text-medium-emphasis text-truncate"}}]},
                 {"component": "VCol", "props": {"cols": "auto"}, "content": [
-                    {"component": "div", "text": views_text.replace("\n", " "),
+                    {"component": "div", "text": views_text,
                      "props": {"class": "text-caption text-center px-2", "style": "min-width:86px;"}}]},
                 {"component": "VCol", "props": {"cols": "auto", "class": "px-2"}, "content": [
-                    {"component": "div", "props": {"class": "d-flex align-center ga-1"},
-                     "content": [status_chip, sub_btn]}]},
+                    {"component": "div", "props": {"class": "d-flex align-center ga-1"}, "content": [
+                        {"component": "VChip", "props": {"size": "x-small", "variant": "tonal", "color": status_color},
+                         "text": status},
+                        sub_btn]}]},
             ],
         }
 
@@ -979,38 +1063,157 @@ class NetflixTop10(_PluginBase):
         return {
             "component": "VRow",
             "content": [{"component": "VCol", "props": {"cols": 12}, "content": [
-                {"component": "VAlert", "props": {"type": type_, "variant": "tonal", "density": "compact"}, "text": text}]}],
+                {"component": "VAlert",
+                 "props": {"type": type_, "variant": "tonal", "density": "compact"},
+                 "text": text}]}],
         }
 
-    # ─── 数据抓取 ───
+    def get_page(self, is_dashboard: bool = False, **kwargs) -> List[dict]:
+        """渲染详情页/仪表盘大屏。is_dashboard=True 时把所有组件塞进一个可滚动视口。"""
+        if not self.get_state():
+            return [{"component": "VAlert",
+                     "props": {"type": "info", "variant": "tonal"},
+                     "text": "插件未启用，请在配置中开启。"}]
 
-    def _fetch_tsv(self, urls: List[str]) -> str:
-        """依次尝试候选 URL（先直连后代理）抓取 TSV 文本。"""
-        proxies = self._get_proxies()
-        attempts: List[Optional[dict]] = [None]
-        if proxies:
-            attempts.append(proxies)
-        last_err = ""
-        for proxy in attempts:
-            for url in urls:
-                try:
-                    resp = RequestUtils(headers=self.HEADERS, timeout=60, proxies=proxy).get_res(url)
-                    if resp is not None and resp.ok:
-                        text = (resp.text or "").strip()
-                        if text and not text.lstrip()[:1] == "<" and "show_title" in text[:2000]:
-                            return text
-                        last_err = f"{url} 返回内容异常"
-                    elif resp is not None:
-                        last_err = f"{url} HTTP {resp.status_code}"
-                    else:
-                        last_err = f"{url} 请求失败"
-                except Exception as e:
-                    last_err = f"{url} {e}"
-                logger.debug("【网飞排行】数据源尝试失败：%s", last_err)
-        raise ConnectionError(
-            f"Netflix 官方数据源请求失败（{last_err}）。"
-            "Netflix 可能限制了当前出口 IP，家庭宽带网络通常可正常访问；如在受限网络环境请为 MoviePilot 配置代理后重试。"
+        cached_view = self.get_data("netflixtop10_view_scope")
+        if isinstance(cached_view, dict) and cached_view.get("scope"):
+            view_scope = str(cached_view["scope"]).strip() or "global"
+        else:
+            view_scope = getattr(self, "_view_scope", "global") or "global"
+
+        cached = self.get_data(self._get_scope_cache_key(view_scope))
+
+        contents: List[dict] = []
+
+        # ① 快捷地区切换条：预设 5 个 + 表单选中的/当前展示的自定义地区
+        dynamic_regions = list(self.PRESET_REGIONS)
+        preset_values = {r["value"] for r in dynamic_regions}
+        for extra in (getattr(self, "_rank_scope", "global"), view_scope):
+            if extra and extra not in preset_values:
+                dynamic_regions.insert(1, {
+                    "value": extra,
+                    "label": country_display_name(extra),
+                    "icon": "mdi-flag-variant",
+                })
+                preset_values.add(extra)
+
+        btn_items: List[dict] = []
+        for r in dynamic_regions:
+            is_active = (r["value"] == view_scope)
+            btn = {
+                "component": "VBtn",
+                "props": {
+                    "size": "small",
+                    "variant": "elevated" if is_active else "tonal",
+                    "color": "primary" if is_active else "default",
+                    "class": "ma-1",
+                    "prepend-icon": r["icon"],
+                },
+                "text": r["label"],
+            }
+            if not is_active:
+                if is_dashboard:
+                    # 仪表盘里没有 PageRender 事件绑定，改用直链跳转
+                    btn["props"]["href"] = (
+                        f"/api/v1/plugin/NetflixTop10/switch-region"
+                        f"?scope={quote(r['value'])}&redirect=1&apikey={settings.API_TOKEN}"
+                    )
+                    btn["props"]["target"] = "_self"
+                else:
+                    btn["events"] = {"click": {
+                        "api": "plugin/NetflixTop10/switch-region",
+                        "method": "get",
+                        "params": {"scope": r["value"], "apikey": settings.API_TOKEN},
+                    }}
+            btn_items.append(btn)
+
+        contents.append({
+            "component": "VCard",
+            "props": {"class": "mb-3", "variant": "outlined"},
+            "content": [{"component": "VCardText",
+                         "props": {"class": "pa-3 d-flex align-center flex-wrap ga-1"},
+                         "content": [
+                             {"component": "span",
+                              "props": {"class": "text-subtitle-2 mr-3 font-weight-bold"},
+                              "text": "切换地区："},
+                             *btn_items]}],
+        })
+
+        if not cached or not isinstance(cached, dict) or not cached.get("rows"):
+            contents.append({
+                "component": "VAlert",
+                "props": {"type": "info", "variant": "tonal", "class": "mb-3"},
+                "text": f"「{country_display_name(view_scope)}」榜单数据后台正在抓取中，请稍后点击「立即刷新」查看。",
+            })
+            return contents
+
+        rows = cached.get("rows", [])
+        header_text = (
+            f"范围：{country_display_name(view_scope)} ｜ 数据周期：{cached.get('week', '最新')} ｜ "
+            f"共 {len(rows)} 条 ｜ 更新：{cached.get('update_time', '')}"
         )
+
+        # ② 顶部信息条 + 操作按钮（仪表盘模式下精简）
+        if not is_dashboard:
+            contents.append({
+                "component": "VRow",
+                "props": {"class": "align-center mb-2", "no-gutters": True},
+                "content": [
+                    {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [
+                        {"component": "VAlert",
+                         "props": {"type": "success", "variant": "tonal", "density": "compact"},
+                         "text": header_text}]},
+                    {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                        {"component": "div", "props": {"class": "d-flex justify-end ga-2"}, "content": [
+                            {"component": "VBtn",
+                             "props": {"size": "small", "color": "primary", "variant": "tonal", "text": "立即刷新"},
+                             "events": {"click": {"api": "plugin/NetflixTop10/run-once",
+                                                  "method": "get",
+                                                  "params": {"apikey": settings.API_TOKEN}}}},
+                            {"component": "VBtn",
+                             "props": {"size": "small", "color": "warning", "variant": "tonal", "text": "清理缓存"},
+                             "events": {"click": {"api": "plugin/NetflixTop10/clear-cache",
+                                                  "method": "get",
+                                                  "params": {"apikey": settings.API_TOKEN}}}},
+                        ]}]},
+                ],
+            })
+
+        # ③ 每个分类一张海报墙
+        target_cats = CATEGORY_ORDER if view_scope == "global" else CATEGORY_ORDER_COUNTRY
+        for cat in target_cats:
+            cat_rows = [r for r in rows if r.get("category") == cat]
+            if not cat_rows:
+                continue
+            cards = [
+                {"component": "VCol",
+                 "props": {"cols": 6, "sm": 4, "md": 3, "lg": 2},
+                 "content": [self._render_poster_card(item)]}
+                for item in cat_rows
+            ]
+            contents.append({
+                "component": "VCard",
+                "props": {"class": "mb-4", "variant": "flat", "style": "background:transparent;"},
+                "content": [
+                    {"component": "VCardTitle",
+                     "props": {"class": "text-subtitle-1 px-1"},
+                     "text": f"🔥 {CATEGORY_ZH.get(cat, cat)} · {cached.get('week', '')}"},
+                    {"component": "VRow", "props": {"dense": True}, "content": cards},
+                ],
+            })
+
+        # 仪表盘模式：所有组件打包进一个滚动视口，支持滚轮翻阅
+        if is_dashboard:
+            return [{
+                "component": "div",
+                "props": {"style": ("max-height: 700px; overflow-y: auto; overflow-x: hidden;"
+                                    " width: 100%; padding-right: 6px;")},
+                "content": contents,
+            }]
+
+        return contents
+
+    # ─── 数据抓取与识别 ───
 
     @staticmethod
     def _get_proxies() -> Optional[dict]:
@@ -1027,8 +1230,45 @@ class NetflixTop10(_PluginBase):
             pass
         return None
 
+    def _fetch_tsv(self, urls: List[str]) -> str:
+        """依次尝试候选 URL（先直连后代理）抓取 TSV 文本，内存缓存 6 小时。"""
+        cache_key = "global" if "global" in urls[0] else "country"
+        cached_entry = self._raw_tsv_cache.get(cache_key)
+        if cached_entry and (time.time() - cached_entry.get("ts", 0) < self._raw_tsv_ttl):
+            return cached_entry.get("text", "")
+
+        proxies = self._get_proxies()
+        attempts: List[Optional[dict]] = [None]
+        if proxies:
+            attempts.append(proxies)
+
+        last_err = ""
+        for proxy in attempts:
+            for url in urls:
+                try:
+                    resp = RequestUtils(headers=self.HEADERS, timeout=60, proxies=proxy).get_res(url)
+                    if resp is not None and resp.ok:
+                        text = (resp.text or "").strip()
+                        if text and not text.lstrip().startswith("<") and "show_title" in text[:2000]:
+                            self._raw_tsv_cache[cache_key] = {"text": text, "ts": time.time()}
+                            return text
+                        last_err = f"{url} 返回内容异常"
+                    elif resp is not None:
+                        last_err = f"{url} HTTP {resp.status_code}"
+                    else:
+                        last_err = f"{url} 请求失败"
+                except Exception as e:
+                    last_err = f"{url} {e}"
+                logger.debug("【网飞排行】数据源尝试失败：%s", last_err)
+
+        raise ConnectionError(
+            f"Netflix 官方数据源请求失败（{last_err}）。"
+            "Netflix 可能限制了当前出口 IP，家庭宽带网络通常可正常访问；"
+            "如在受限网络环境请为 MoviePilot 配置代理后重试。"
+        )
+
     def _run_refresh_safe(self, notify: bool = True, scope: Optional[str] = None):
-        """带锁的刷新入口（线程安全）。scope=None 用 self._rank_scope。"""
+        """带锁的刷新入口（线程安全）。scope=None 时用当前展示地区。"""
         with self._fetch_lock:
             try:
                 self._auto_refresh(notify=notify, scope=scope)
@@ -1036,11 +1276,8 @@ class NetflixTop10(_PluginBase):
                 logger.error("【网飞排行】刷新失败: %s", e)
 
     def _auto_refresh(self, notify: bool = True, scope: Optional[str] = None):
-        """核心刷新：抓取榜单 -> TMDB 识别 -> 更新缓存 -> 新上榜通知。
-
-        :param scope: 临时覆盖榜单范围（None 表示用 self._rank_scope）。
-        """
-        scope = (scope or self._rank_scope or "global").strip() or "global"
+        """核心刷新：抓取榜单 -> TMDB 识别 -> 更新缓存 -> 新上榜通知。"""
+        scope = (scope or self._view_scope or "global").strip() or "global"
         logger.info("【网飞排行】开始刷新，scope=%s", scope)
         country = None if scope == "global" else scope
         urls = self.GLOBAL_URLS if country is None else self.COUNTRIES_URLS
@@ -1054,29 +1291,25 @@ class NetflixTop10(_PluginBase):
         if countries:
             self.save_data(self._countries_key, {"countries": countries, "ts": time.time()})
 
-        # 与旧缓存合并：已识别的 TMDB 信息直接复用（仅当 scope 一致时）。
+        # 复用同一地区的旧缓存里已识别的 TMDB 身份。
         # 复用前先确认识别缓存里仍有该条目的有效记录，否则重新识别 ——
         # 否则一旦某次识别错误（或识别策略升级），错误的 tmdbid/海报会被永久黏住。
-        cached = self.get_data(self._cache_key)
+        scope_cache_key = self._get_scope_cache_key(scope)
+        cached = self.get_data(scope_cache_key)
         existing: Dict[str, dict] = {}
         if cached and isinstance(cached, dict) and cached.get("scope") == scope:
             for old in cached.get("rows", []):
                 if not old.get("tmdbid"):
                     continue
-                probe = self._get_cached(
-                    self._tmdb_cache_key(old.get("name") or "", old.get("mtype") or "TV"),
-                    self._tmdb_cache_ttl,
-                )
-                if not probe:
+                if not self._get_cached(self._tmdb_cache_key(old.get("name") or "", old.get("mtype") or "TV"),
+                                        self._tmdb_cache_ttl):
                     continue
-                key = f"{old.get('category', '')}::{old.get('name', '')}"
-                existing[key] = old
+                existing[f"{old.get('category', '')}::{old.get('name', '')}"] = old
 
         enriched = []
         new_tmdb_count = 0
         for item in items:
-            key = f"{item['category']}::{item['name']}"
-            old = existing.get(key)
+            old = existing.get(f"{item['category']}::{item['name']}")
             if old:
                 for field in ("tmdbid", "poster", "year", "zh_name"):
                     if old.get(field):
@@ -1093,27 +1326,19 @@ class NetflixTop10(_PluginBase):
             enriched.append(item)
 
         week = enriched[0].get("week", "") if enriched else ""
-        result = {
-            "scope": scope,
-            "week": week,
-            "rows": enriched,
-            "total": len(enriched),
+        self.save_data(scope_cache_key, {
+            "scope": scope, "week": week, "rows": enriched, "total": len(enriched),
             "update_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "timestamp": time.time(),
-        }
-        self.save_data(self._cache_key, result)
+        })
         logger.info("【网飞排行】刷新完成，scope=%s 周期 %s 共 %d 条（新识别 TMDB %d 条）",
                     scope, week, len(enriched), new_tmdb_count)
-
-        # 刷新成功后同步更新 view_scope，使详情页立刻与缓存一致
-        self._view_scope = scope
-        self.save_data("netflixtop10_view_scope", {"scope": scope, "ts": time.time()})
 
         if notify:
             self._notify_new_entries(enriched, scope, week)
 
     def _refresh_country_list(self):
-        """后台刷新国家列表（7 天一次）。"""
+        """后台刷新国家列表（7 天一次），供配置表单与自定义地区使用。"""
         try:
             cached = self.get_data(self._countries_key)
             if cached and isinstance(cached, dict) and cached.get("countries"):
@@ -1172,10 +1397,12 @@ class NetflixTop10(_PluginBase):
         #    刻意绕开 TmdbApi._project_search_results：它用 `查询词 in item["name"]` 过滤，
         #    而 language=zh 时 item["name"] 是中文名（"绅士们"/"怪物史瑞克"），
         #    英文榜单标题永远不可能是其子串 —— 结果会被整批过滤掉（曾导致 40 条只认出 11 条）。
-        probed: List[tuple] = []
+        probed: List[Tuple[str, list]] = []
         for cand_title in candidates:
             try:
                 api = TmdbHelper.api()
+                if not api:
+                    break
                 if media_type == MediaType.MOVIE:
                     raw_results = list(api.search.movies(term=cand_title) or [])
                 else:
@@ -1190,14 +1417,12 @@ class NetflixTop10(_PluginBase):
             if matched:
                 tmdb_id = matched
                 if cand_title != title:
-                    logger.info(
-                        "【网飞排行】'%s' 未直接命中，已用清理后标题 '%s' 匹配到 TMDB %s",
-                        title, cand_title, tmdb_id,
-                    )
+                    logger.info("【网飞排行】'%s' 未直接命中，已用清理后标题 '%s' 匹配到 TMDB %s",
+                                title, cand_title, tmdb_id)
                 break
 
         # 2. 回退：宿主识别链（利用宿主 TMDB 缓存与中文别名匹配）
-        if not tmdb_id:
+        if not tmdb_id and getattr(self, "chain", None):
             try:
                 meta = _create_meta_info(title, media_type)
                 if meta:
@@ -1226,15 +1451,16 @@ class NetflixTop10(_PluginBase):
         # 4. 详情（海报/日期/中文名），7 天缓存
         detail_key = f"netflixtop10_detail_{mtype}_{tmdb_id}"
         detail = self._get_cached(detail_key, self._detail_cache_ttl)
-        if not detail:
+        if detail is None:
             try:
                 api = TmdbHelper.api()
-                if media_type == MediaType.MOVIE:
-                    detail = api.movie.details(tmdb_id)
-                else:
-                    detail = api.tv.details(tmdb_id)
-                if detail:
-                    self._save_cached(detail_key, detail)
+                if api:
+                    if media_type == MediaType.MOVIE:
+                        detail = api.movie.details(tmdb_id)
+                    else:
+                        detail = api.tv.details(tmdb_id)
+                    if detail:
+                        self._save_cached(detail_key, detail)
             except Exception as e:
                 logger.debug("【网飞排行】TMDB 详情 %s 失败：%s", tmdb_id, e)
                 detail = None
@@ -1252,10 +1478,11 @@ class NetflixTop10(_PluginBase):
     # ─── 媒体状态 ───
 
     def _check_media_status(self, tmdbid: int, name: str = "", mtype: str = "TV") -> str:
-        """按 TMDB 媒体身份返回 影片已入库 / 订阅已添加 / 未添加订阅。"""
+        """按 TMDB 媒体身份返回 影片已入库 / 订阅已添加 / 未添加订阅（结果缓存 30 分钟）。"""
         if not tmdbid:
             return "未添加订阅"
         media_type = MediaType.MOVIE if mtype == "MOVIE" else MediaType.TV
+        m_val = media_type.value
 
         status_key = f"netflixtop10_status_{mtype}_{tmdbid}"
         cached = self._get_cached(status_key, self._status_cache_ttl)
@@ -1265,44 +1492,51 @@ class NetflixTop10(_PluginBase):
         media_source = "themoviedb"
         media_id = str(tmdbid)
         status = "未添加订阅"
-        try:
-            # 1. 媒体库
-            item = self._media_oper.exists(
-                media_source=media_source, media_id=media_id, mtype=media_type.value
-            )
-            if item:
-                status = "影片已入库"
-        except Exception as e:
-            logger.debug("【网飞排行】媒体库查询异常：%s", e)
 
-        if status == "未添加订阅" and name:
-            # 2. 按标题兜底
+        # 1. 媒体库（V3: media_source/media_id；V2: tmdbid）
+        if self._media_oper:
             try:
-                item = self._media_oper.exists(title=name, mtype=media_type.value)
-                if item:
+                if self._media_oper.exists(media_source=media_source, media_id=media_id, mtype=m_val):
+                    status = "影片已入库"
+            except Exception as e:
+                logger.debug("【网飞排行】媒体库查询异常：%s", e)
+                try:
+                    if self._media_oper.exists(tmdbid=int(tmdbid), mtype=m_val):
+                        status = "影片已入库"
+                except Exception:
+                    pass
+
+        # 2. 按标题兜底
+        if status == "未添加订阅" and name and self._media_oper:
+            try:
+                if self._media_oper.exists(title=name, mtype=m_val):
                     status = "影片已入库"
             except Exception as e:
                 logger.debug("【网飞排行】按标题查询媒体库异常：%s", e)
 
-        if status == "未添加订阅":
-            # 3. 整理记录（兼容无媒体服务器同步协议的环境）
+        # 3. 整理记录（兼容无媒体服务器同步协议的环境）
+        if status == "未添加订阅" and self._transfer_oper:
             try:
                 records = self._transfer_oper.get_by(
-                    media_source=media_source, media_id=media_id, mtype=media_type.value
+                    media_source=media_source, media_id=media_id, mtype=m_val
                 )
                 if any(getattr(r, "status", False) for r in records or []):
                     status = "影片已入库"
             except Exception as e:
                 logger.debug("【网飞排行】整理记录查询异常：%s", e)
 
-        if status == "未添加订阅":
-            # 4. 订阅表
+        # 4. 订阅表（V3: list_by_media_identity；V2: exists / get_by_tmdbid）
+        if status == "未添加订阅" and self._subscribe_oper:
+            oper = self._subscribe_oper
             try:
-                subs = self._subscribe_oper.list_by_media_identity(
-                    media_source=media_source, media_id=media_id
-                )
-                if subs:
-                    status = "订阅已添加"
+                if hasattr(oper, "list_by_media_identity"):
+                    if oper.list_by_media_identity(media_source=media_source, media_id=media_id):
+                        status = "订阅已添加"
+                else:
+                    if hasattr(oper, "exists") and oper.exists(tmdbid=int(tmdbid), mtype=m_val):
+                        status = "订阅已添加"
+                    elif hasattr(oper, "get_by_tmdbid") and oper.get_by_tmdbid(tmdbid=int(tmdbid), mtype=m_val):
+                        status = "订阅已添加"
             except Exception as e:
                 logger.debug("【网飞排行】订阅查询异常：%s", e)
 
@@ -1311,33 +1545,55 @@ class NetflixTop10(_PluginBase):
 
     # ─── 订阅 ───
 
-    def _add_subscription(self, tmdbid: int, name: str, mtype: str, year: str = "") -> tuple:
-        """调用订阅链添加订阅，返回 (success, message)。"""
-        media_type = MediaType.MOVIE if mtype == "MOVIE" else MediaType.TV
-        try:
-            sub_id, msg = SubscribeChain().add(
-                title=name,
-                year=year or "",
-                mtype=media_type,
-                media_source="themoviedb",
-                media_id=str(tmdbid),
-                username="网飞排行",
-            )
-            if sub_id:
-                # 失效状态缓存
-                self.del_data(f"netflixtop10_status_{mtype}_{tmdbid}")
-                return True, f"订阅已添加：{name}"
-            return False, str(msg or "添加订阅失败")
-        except Exception as e:
-            logger.error("【网飞排行】添加订阅异常：%s", e)
-            return False, str(e)
+    def _add_subscription(
+        self, tmdbid: int, name: str, mtype: str, year: str = "", season: Optional[int] = None
+    ) -> Tuple[bool, str]:
+        """调用订阅链添加订阅，返回 (success, message)。
 
-    def add_subscribe(self, tmdbid: int = None, name: str = "", mtype: str = "TV", apikey: str = None):
+        MoviePilot V3 的 SubscribeChain.add 使用 media_source + media_id，
+        V2 使用 tmdbid；这里两种签名都试一次，保证两个大版本都能订阅。
+        """
+        if not SubscribeChain:
+            return False, "订阅链未就绪"
+        media_type = MediaType.MOVIE if mtype == "MOVIE" else MediaType.TV
+
+        base_kwargs: Dict[str, Any] = {
+            "title": name,
+            "year": year or "",
+            "mtype": media_type,
+            "username": "网飞排行",
+        }
+        if season:
+            base_kwargs["season"] = int(season)
+
+        attempts = [
+            {**base_kwargs, "media_source": "themoviedb", "media_id": str(int(tmdbid))},  # V3
+            {**base_kwargs, "tmdbid": int(tmdbid)},                                       # V2
+        ]
+        last_msg = ""
+        for kwargs in attempts:
+            try:
+                sub_id, msg = SubscribeChain().add(**kwargs)
+            except Exception as e:
+                last_msg = str(e)
+                logger.debug("【网飞排行】订阅调用失败（%s）：%s", sorted(kwargs), e)
+                continue
+            if sub_id:
+                # 失效状态缓存，让卡片立刻反映"订阅已添加"
+                self.del_data(f"netflixtop10_status_{mtype}_{tmdbid}")
+                suffix = f" 第{season}季" if season else ""
+                return True, f"订阅已添加：{name}{suffix}"
+            last_msg = str(msg or "添加订阅失败")
+        return False, last_msg or "添加订阅失败"
+
+    def add_subscribe(
+        self, tmdbid: int = None, name: str = "", mtype: str = "TV", apikey: str = None, season: int = None
+    ):
         """API：为指定片目添加订阅。"""
         if apikey != settings.API_TOKEN:
             return {"success": False, "message": "API密钥错误"}
         name = str(name or "").strip()
-        logger.info("【网飞排行】添加订阅请求：%s (TMDB=%s, 类型=%s)", name, tmdbid, mtype)
+        logger.info("【网飞排行】添加订阅请求：%s (TMDB=%s, 类型=%s, 季=%s)", name, tmdbid, mtype, season)
 
         if not tmdbid and name:
             tmdb_info = self._search_tmdb_with_cache(name, mtype)
@@ -1354,55 +1610,59 @@ class NetflixTop10(_PluginBase):
         if status == "订阅已添加":
             return {"success": False, "message": "已订阅，无需重复订阅"}
 
-        ok, msg = self._add_subscription(tmdbid, name, mtype)
+        ok, msg = self._add_subscription(tmdbid, name, mtype, season=season)
         return {"success": ok, "message": msg, "data": {"tmdbid": tmdbid}}
 
     def _update_cached_tmdbid(self, name: str, mtype: str, tmdbid: int) -> None:
-        """将即时识别出的 TMDB ID 回写主缓存。"""
+        """将即时识别出的 TMDB ID 回写当前地区缓存。"""
         if not name or not tmdbid:
             return
         try:
-            cached = self.get_data(self._cache_key)
+            key = self._get_scope_cache_key(getattr(self, "_view_scope", "global") or "global")
+            cached = self.get_data(key)
             if not isinstance(cached, dict):
                 return
+            hit = False
             for item in cached.get("rows", []):
                 if item.get("name") == name and item.get("mtype") == mtype:
                     item["tmdbid"] = int(tmdbid)
+                    hit = True
                     break
-            self.save_data(self._cache_key, cached)
+            if hit:
+                self.save_data(key, cached)
         except Exception as e:
             logger.debug("【网飞排行】回写缓存失败：%s", e)
 
     # ─── 新上榜通知 ───
 
     def _notify_new_entries(self, rows: List[dict], scope: str, week: str):
-        """新上榜提醒：对比上次榜单快照，推送新上榜片目（按周+片目去重）。"""
+        """新上榜提醒：对比上次榜单快照，推送新上榜片目（按周 + 片目去重）。"""
         try:
             if not self.get_state() or not self._reminder_enabled:
                 return
 
-            prev = self.get_data(self._prev_key)
+            prev_key = f"{self._prev_key}_{scope}"
+            notified_key = f"{self._notified_key}_{scope}"
+
+            prev = self.get_data(prev_key)
             prev_titles: Dict[str, set] = {}
             if prev and isinstance(prev, dict) and prev.get("scope") == scope:
                 for cat, names in (prev.get("titles") or {}).items():
                     prev_titles[cat] = set(names or [])
 
-            # 找出新上榜：当前在榜但上次不在榜
-            new_items = []
-            for item in rows:
-                cat, name = item.get("category", ""), item.get("name", "")
-                if name and name not in prev_titles.get(cat, set()):
-                    new_items.append(item)
+            new_items = [
+                item for item in rows
+                if item.get("name") and item["name"] not in prev_titles.get(item.get("category", ""), set())
+            ]
 
-            # 去重记录（同周同片目只推送一次）
-            record = self.get_data(self._notified_key) or {}
+            record = self.get_data(notified_key) or {}
             sent: set = set()
             if isinstance(record, dict) and record.get("week") == week and record.get("scope") == scope:
                 sent = set(record.get("items") or [])
             pending = [i for i in new_items if f"{i.get('category')}::{i.get('name')}" not in sent]
 
             # 更新快照（无论是否推送，快照都以本次为准）
-            self.save_data(self._prev_key, {
+            self.save_data(prev_key, {
                 "scope": scope,
                 "week": week,
                 "titles": {cat: sorted({i["name"] for i in rows if i.get("category") == cat})
@@ -1414,38 +1674,48 @@ class NetflixTop10(_PluginBase):
                 logger.info("【网飞排行】无待推送的新上榜片目（新上榜 %d 条均已推送过）", len(new_items))
                 return
 
-            mtype_enum = MessageType
-            try:
-                mtype = mtype_enum[str(self._reminder_msgtype or "Plugin")]
-            except (KeyError, TypeError):
-                mtype = mtype_enum.Manual
+            mtype = None
+            if MessageType:
+                try:
+                    mtype = MessageType[str(self._reminder_msgtype or "Plugin")]
+                except (KeyError, TypeError):
+                    mtype = getattr(MessageType, "Manual", getattr(MessageType, "Plugin", None))
+            if mtype is None:
+                logger.warning("【网飞排行】未取到消息类型，跳过通知")
+                return
 
             scope_text = "全球" if scope == "global" else country_display_name(scope)
             lines = [f"Netflix Top 10 新上榜（{scope_text} · {week}）"]
-            images = []
+            images: List[str] = []
             for item in pending:
                 line = f"🆕 {item['rank']}. 《{item.get('zh_name') or item.get('name', '')}》"
                 line += f"（{item.get('category_zh', '')}）"
                 if item.get("views"):
                     line += f"周观看{format_count(item['views'])}"
                 # 自动订阅（可选）
+                season_int = None
+                if item.get("season"):
+                    _, season_int = extract_clean_season(item["season"])
                 tag = ""
                 if (self._auto_subscribe and item.get("tmdbid")
                         and self._check_media_status(item["tmdbid"], item["name"], item["mtype"]) == "未添加订阅"):
                     ok, _ = self._add_subscription(
-                        item["tmdbid"], item["name"], item["mtype"], item.get("year", "")
+                        item["tmdbid"], item["name"], item["mtype"], item.get("year", ""), season=season_int
                     )
                     tag = "【已自动订阅】" if ok else "【未订阅】"
                 if not tag:
-                    status = self._check_media_status(item.get("tmdbid", 0), item.get("name", ""), item.get("mtype", "TV"))
+                    status = self._check_media_status(
+                        item.get("tmdbid", 0), item.get("name", ""), item.get("mtype", "TV")
+                    )
                     tag = "【未订阅】" if status == "未添加订阅" else "【已订阅】"
                 lines.append(line + tag)
-                # 海报
+
                 poster = item.get("poster") or ""
                 if poster.startswith("/api/v1/system/img/1?imgurl="):
                     images.append(poster.split("imgurl=", 1)[1])
                 elif poster.startswith("http"):
                     images.append(poster)
+
                 # 每 8 条一批推送
                 if len(lines) >= 9:
                     self.post_message(
@@ -1454,6 +1724,7 @@ class NetflixTop10(_PluginBase):
                     )
                     lines = [f"Netflix Top 10 新上榜（{scope_text} · {week}）续"]
                     images = []
+
             if len(lines) > 1:
                 self.post_message(
                     mtype=mtype, title="网飞排行榜新上榜", text="\n".join(lines),
@@ -1461,7 +1732,7 @@ class NetflixTop10(_PluginBase):
                 )
 
             sent.update(f"{i.get('category')}::{i.get('name')}" for i in pending)
-            self.save_data(self._notified_key, {
+            self.save_data(notified_key, {
                 "scope": scope, "week": week,
                 "items": sorted(sent)[-200:],
                 "last_run": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1473,17 +1744,15 @@ class NetflixTop10(_PluginBase):
     # ─── 订阅变更事件（失效状态短缓存）───
 
     @eventmanager.register(
-        [
-            EventType.SubscribeDeleted,
-            EventType.SubscribeModified,
-            EventType.SubscribeAdded,
-        ]
+        [EventType.SubscribeDeleted, EventType.SubscribeModified, EventType.SubscribeAdded]
+        if EventType else []
     )
-    def on_subscribe_changed(self, event: Event) -> None:
+    def on_subscribe_changed(self, event: Any) -> None:
         if not getattr(self, "_enabled", False):
             return
         try:
-            data = event.event_data if isinstance(event.event_data, dict) else {}
+            event_data = getattr(event, "event_data", None)
+            data = event_data if isinstance(event_data, dict) else {}
             snap = data.get("subscribe_info") if isinstance(data.get("subscribe_info"), dict) else {}
             media = data.get("mediainfo") if isinstance(data.get("mediainfo"), dict) else {}
             info = snap or media
@@ -1503,70 +1772,51 @@ class NetflixTop10(_PluginBase):
     # ─── API 端点 ───
 
     def run_once(self, apikey: str = None):
-        """API：立即抓取一次（同步执行，返回结果并更新缓存）。"""
+        """API：立即抓取一次（后台线程执行，避免请求超时）。"""
         if apikey != settings.API_TOKEN:
             return {"success": False, "message": "API密钥错误"}
-        start = time.time()
-        try:
-            self._auto_refresh(notify=True, scope=self._view_scope)
-            cached = self.get_data(self._cache_key) or {}
-            elapsed = round(time.time() - start, 1)
-            return {
-                "success": True,
-                "message": f"刷新完成，耗时 {elapsed}s",
-                "data": {"total": cached.get("total", 0), "week": cached.get("week", "")},
-            }
-        except Exception as e:
-            logger.error("【网飞排行】立即运行失败：%s", e)
-            return {"success": False, "message": str(e)}
+        scope = getattr(self, "_view_scope", "global") or "global"
+        threading.Thread(
+            target=self._run_refresh_safe, kwargs={"notify": True, "scope": scope},
+            name="NetflixTop10.RunOnce", daemon=True,
+        ).start()
+        return {"success": True, "message": "已在后台启动刷新，约需 10~30 秒，稍后刷新页面查看"}
 
-    def switch_region(self, scope: str = "", apikey: str = None):
+    def switch_region(self, scope: str = "", apikey: str = None, redirect: int = 0):
         """API：切换详情页展示的地区榜单。
 
-        立即更新 view_scope 并启动后台线程抓取新地区数据；
-        当前缓存（旧地区）保留供过渡展示，前端刷新页面即可看到新地区。
+        立即更新 view_scope 并启动后台线程抓取新地区数据；已有该地区缓存则直接命中。
         """
         if apikey != settings.API_TOKEN:
             return {"success": False, "message": "API密钥错误"}
-        scope = (scope or "").strip() or "global"
-        # 合法性校验：必须是 5 个预设之一，否则用 global
-        valid_values = {r["value"] for r in self.PRESET_REGIONS}
-        if scope not in valid_values:
-            scope = "global"
-        label = next((r["label"] for r in self.PRESET_REGIONS if r["value"] == scope), scope)
-        cached = self.get_data(self._cache_key)
-        already = (cached and isinstance(cached, dict)
-                   and cached.get("scope") == scope
-                   and cached.get("rows"))
+        scope = (scope or "global").strip() or "global"
+        label = "全球" if scope == "global" else country_display_name(scope)
+
         # 先更新 view_scope + 持久化，让 get_page 立刻反映新选择
         self._view_scope = scope
         self.save_data("netflixtop10_view_scope", {"scope": scope, "ts": time.time()})
-        if already:
-            logger.info("【网飞排行】切换地区 %s：缓存已存在，跳过抓取", label)
-            return {
-                "success": True,
-                "message": f"已切换至「{label}」榜，缓存有效（周期 {cached.get('week', '未知')}）",
-                "data": {"scope": scope, "week": cached.get("week", ""), "from_cache": True},
-            }
-        # 后台抓取新地区
-        logger.info("【网飞排行】切换地区 %s：启动后台抓取", label)
-        threading.Thread(
-            target=self._run_refresh_safe,
-            kwargs={"notify": False, "scope": scope},
-            name=f"NetflixTop10.SwitchRegion.{scope}",
-            daemon=True,
-        ).start()
-        return {
-            "success": True,
-            "message": f"已切换至「{label}」榜，正在后台抓取（约 1-2 分钟），请稍后刷新页面",
-            "data": {"scope": scope, "week": "", "from_cache": False},
-        }
+
+        cached = self.get_data(self._get_scope_cache_key(scope))
+        if not (cached and isinstance(cached, dict) and cached.get("rows")):
+            logger.info("【网飞排行】切换地区 %s：启动后台抓取", label)
+            threading.Thread(
+                target=self._run_refresh_safe, kwargs={"notify": False, "scope": scope},
+                name=f"NetflixTop10.SwitchRegion.{scope}", daemon=True,
+            ).start()
+
+        if redirect:
+            from fastapi.responses import RedirectResponse
+
+            return RedirectResponse(url="/#/", status_code=303)
+
+        return {"success": True, "message": f"已切换至 {label}，稍后刷新页面查看"}
 
     def get_cache(self, apikey: str = None):
-        """API：获取缓存数据（每次重算订阅状态）。"""
+        """API：获取当前地区缓存数据（每次重算订阅状态）。"""
         if apikey != settings.API_TOKEN:
             return {"success": False, "message": "API密钥错误"}
-        cached = self.get_data(self._cache_key)
+        scope = getattr(self, "_view_scope", "global") or "global"
+        cached = self.get_data(self._get_scope_cache_key(scope))
         if cached and isinstance(cached, dict) and cached.get("rows"):
             for item in cached.get("rows", []):
                 item["status"] = self._check_media_status(
@@ -1587,9 +1837,10 @@ class NetflixTop10(_PluginBase):
                 if key.startswith("netflixtop10_"):
                     self.del_data(key)
                     removed += 1
+            self._raw_tsv_cache.clear()
             logger.info("【网飞排行】已清理 %d 个缓存项，开始重新抓取", removed)
             try:
-                self._auto_refresh(notify=False)
+                self._auto_refresh(notify=False, scope=getattr(self, "_view_scope", "global") or "global")
                 msg = f"已清理 {removed} 个缓存项，并重新抓取最新数据"
             except Exception as e:
                 msg = f"已清理 {removed} 个缓存项，但重新抓取失败：{e}"

@@ -50,9 +50,26 @@ class _Settings:
     API_TOKEN = "TEST_TOKEN"
 
 
+def _extract_clean_season(season_raw):
+    """桩：与插件里的实现保持一致的季数提取（v1.1.21 起卡片标题会带「第N季」）。"""
+    import re as _re
+
+    s = str(season_raw or "").strip()
+    if not s or s.upper() == "N/A":
+        return "", None
+    m = _re.search(r"Season\s*(\d+)", s, _re.IGNORECASE) or _re.search(r"第\s*(\d+)\s*季", s)
+    if m:
+        num = int(m.group(1))
+        return f"第{num}季", num
+    if _re.search(r"Limited\s*Series", s, _re.IGNORECASE) or "限定" in s:
+        return "限定剧", 1
+    return "", None
+
+
 ns = {
     "quote": quote,
     "format_count": lambda n: f"{n:,}",
+    "extract_clean_season": _extract_clean_season,
     "MediaType": MediaType,
     "settings": _Settings(),
     "Any": object,
