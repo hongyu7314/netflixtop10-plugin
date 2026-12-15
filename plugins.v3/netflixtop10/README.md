@@ -2,6 +2,11 @@
 
 MoviePilot V3 插件。基于 Netflix 官方公开的 [Tudum Top 10](https://www.netflix.com/tudum/top10) 周榜数据，覆盖 **剧集（英语/非英语）+ 电影（英语/非英语）** 共四个榜单分类。
 
+**v1.1.22**（修复前端信封校验导致的「服务器返回无响应」）：
+- 🐛 所有 API 端点（切换地区 / 立即刷新 / 获取缓存 / 清缓存 / 订阅）统一返回完整信封 `{success, message, data}`。
+  MoviePilot V3 前端要求该信封**恰好**是这三个键（`success` 为布尔、`message` 为字符串、`data` 必须存在），缺 `data` 会被判定为无效响应并弹错——
+  表现为点「切换地区」提示服务器返回无响应（实际后台已切换成功）。
+
 **v1.1.21**（以「MoviePilot V2 终极稳定版 v1.1.21」代码为基线整体替换 + V3 适配）：
 - 🆕 **首页仪表盘大屏**：`get_dashboard` / `get_dashboard_meta`，可挂载到 MoviePilot 首页，组件自动装入可滚动视口（支持滚轮翻阅）。
 - 🆕 **动态自选地区**：预设全球/中国香港/美国/韩国/日本，外加配置表单中选中的任意 Netflix 市场；**按地区分桶缓存**（`netflixtop10_rank_<scope>`），切换地区已抓取过就直接命中。

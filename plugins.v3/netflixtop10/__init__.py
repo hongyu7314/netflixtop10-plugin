@@ -1,5 +1,5 @@
 """
-网飞热门榜 - MoviePilot V3 插件（v1.1.21）
+网飞热门榜 - MoviePilot V3 插件（v1.1.22）
 
 本版以「MoviePilot V2 终极稳定版 v1.1.21」的插件代码为基线整体替换，
 并补齐 MoviePilot V3 运行环境所需的适配，以及 V3 线上已验证的修复。
@@ -497,7 +497,7 @@ class NetflixTop10(_PluginBase):
         "精准识别分季订阅，海报墙直达站内详情页。"
     )
     plugin_icon = "https://upload.wikimedia.org/wikipedia/commons/thumb/0/08/Netflix_2015_logo.svg/512px-Netflix_2015_logo.svg.png"
-    plugin_version = "1.1.21"
+    plugin_version = "1.1.22"
     plugin_author = "hongyu7314, shenche"
     author_url = "https://github.com/hongyu7314"
     plugin_config_prefix = "netflixtop10_"
@@ -1591,7 +1591,7 @@ class NetflixTop10(_PluginBase):
     ):
         """API：为指定片目添加订阅。"""
         if apikey != settings.API_TOKEN:
-            return {"success": False, "message": "API密钥错误"}
+            return self._api_resp(False, "API密钥错误")
         name = str(name or "").strip()
         logger.info("【网飞排行】添加订阅请求：%s (TMDB=%s, 类型=%s, 季=%s)", name, tmdbid, mtype, season)
 
@@ -1601,17 +1601,17 @@ class NetflixTop10(_PluginBase):
                 tmdbid = tmdb_info.get("id")
                 self._update_cached_tmdbid(name, mtype, tmdbid)
         if not tmdbid:
-            return {"success": False, "message": f"未能识别《{name or '未知'}》的 TMDB 信息，请先刷新数据"}
+            return self._api_resp(False, f"未能识别《{name or '未知'}》的 TMDB 信息，请先刷新数据")
 
         tmdbid = int(tmdbid)
         status = self._check_media_status(tmdbid, name, mtype)
         if status == "影片已入库":
-            return {"success": False, "message": "影片已入库，无需订阅"}
+            return self._api_resp(False, "影片已入库，无需订阅", {"tmdbid": tmdbid})
         if status == "订阅已添加":
-            return {"success": False, "message": "已订阅，无需重复订阅"}
+            return self._api_resp(False, "已订阅，无需重复订阅", {"tmdbid": tmdbid})
 
         ok, msg = self._add_subscription(tmdbid, name, mtype, season=season)
-        return {"success": ok, "message": msg, "data": {"tmdbid": tmdbid}}
+        return self._api_resp(ok, msg, {"tmdbid": tmdbid})
 
     def _update_cached_tmdbid(self, name: str, mtype: str, tmdbid: int) -> None:
         """将即时识别出的 TMDB ID 回写当前地区缓存。"""
@@ -1771,16 +1771,28 @@ class NetflixTop10(_PluginBase):
 
     # ─── API 端点 ───
 
+    @staticmethod
+    def _api_resp(success: bool, message: str, data: Any = None) -> dict:
+        """统一 API 返回信封。
+
+        ⚠️ MoviePilot V3 前端请求层（interceptors）会严格校验信封：
+        必须**恰好**是 success(boolean) / message(string) / data(存在) 三个键，
+        否则 reject 并弹出「服务器返回了无效响应」（用户侧看到的就是切换地区失败提示）。
+        所以每个端点都必须走这个函数，不要手写只带 success+message 的 dict。
+        """
+        return {"success": bool(success), "message": str(message or ""),
+                "data": {} if data is None else data}
+
     def run_once(self, apikey: str = None):
         """API：立即抓取一次（后台线程执行，避免请求超时）。"""
         if apikey != settings.API_TOKEN:
-            return {"success": False, "message": "API密钥错误"}
+            return self._api_resp(False, "API密钥错误")
         scope = getattr(self, "_view_scope", "global") or "global"
         threading.Thread(
             target=self._run_refresh_safe, kwargs={"notify": True, "scope": scope},
             name="NetflixTop10.RunOnce", daemon=True,
         ).start()
-        return {"success": True, "message": "已在后台启动刷新，约需 10~30 秒，稍后刷新页面查看"}
+        return self._api_resp(True, "已在后台启动刷新，约需 10~30 秒，稍后刷新页面查看")
 
     def switch_region(self, scope: str = "", apikey: str = None, redirect: int = 0):
         """API：切换详情页展示的地区榜单。
@@ -1788,7 +1800,7 @@ class NetflixTop10(_PluginBase):
         立即更新 view_scope 并启动后台线程抓取新地区数据；已有该地区缓存则直接命中。
         """
         if apikey != settings.API_TOKEN:
-            return {"success": False, "message": "API密钥错误"}
+            return self._api_resp(False, "API密钥错误")
         scope = (scope or "global").strip() or "global"
         label = "全球" if scope == "global" else country_display_name(scope)
 
@@ -1809,12 +1821,13 @@ class NetflixTop10(_PluginBase):
 
             return RedirectResponse(url="/#/", status_code=303)
 
-        return {"success": True, "message": f"已切换至 {label}，稍后刷新页面查看"}
+        return self._api_resp(True, f"已切换至 {label}，稍后刷新页面查看",
+                              {"scope": scope, "label": label})
 
     def get_cache(self, apikey: str = None):
         """API：获取当前地区缓存数据（每次重算订阅状态）。"""
         if apikey != settings.API_TOKEN:
-            return {"success": False, "message": "API密钥错误"}
+            return self._api_resp(False, "API密钥错误")
         scope = getattr(self, "_view_scope", "global") or "global"
         cached = self.get_data(self._get_scope_cache_key(scope))
         if cached and isinstance(cached, dict) and cached.get("rows"):
@@ -1822,13 +1835,13 @@ class NetflixTop10(_PluginBase):
                 item["status"] = self._check_media_status(
                     item.get("tmdbid", 0), item.get("name", ""), item.get("mtype", "TV")
                 )
-            return {"success": True, "data": cached}
-        return {"success": True, "data": {"rows": [], "total": 0}}
+            return self._api_resp(True, "", cached)
+        return self._api_resp(True, "", {"rows": [], "total": 0})
 
     def clear_cache(self, apikey: str = None):
         """API：清理全部插件缓存并静默重建。"""
         if apikey != settings.API_TOKEN:
-            return {"success": False, "message": "API密钥错误"}
+            return self._api_resp(False, "API密钥错误")
         try:
             all_items = self.get_data() or []
             removed = 0
@@ -1844,6 +1857,6 @@ class NetflixTop10(_PluginBase):
                 msg = f"已清理 {removed} 个缓存项，并重新抓取最新数据"
             except Exception as e:
                 msg = f"已清理 {removed} 个缓存项，但重新抓取失败：{e}"
-            return {"success": True, "message": msg, "data": {"count": removed}}
+            return self._api_resp(True, msg, {"count": removed})
         except Exception as e:
-            return {"success": False, "message": str(e)}
+            return self._api_resp(False, str(e))

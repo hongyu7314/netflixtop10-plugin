@@ -2,7 +2,7 @@
   "PluginID": "NetflixTop10",
   "Name": "网飞排行榜",
   "Module": "plugins.v3.netflixtop10",
-  "Version": "1.1.21",
+  "Version": "1.1.22",
   "Author": "hongyu7314, shenche",
   "Description": "Netflix（Tudum Top 10）官方周榜：动态自选地区一键切换，仪表盘大屏挂载，海报墙精准识别分季独立订阅，直达站内详情页。",
   "AuthorLink": "https://github.com/hongyu7314",
